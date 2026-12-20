@@ -1,0 +1,40 @@
+# Local settings, accounts, and mod data
+UserData/
+RimWorldGitHubUpdaterBackups/
+.rimworld-github-updater.json
+settings.json
+.env
+.env.*
+credentials*.json
+client_secret*.json
+oauth*.json
+token*.json
+*.pem
+*.key
+*.pfx
+
+# Python and local tooling
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Windows distributables and build output
+/runtime/
+bin/
+obj/
+build/
+dist/
+*.exe
+*.dll
+*.pyd
+*.pdb
+*.zip
+Thumbs.db
+.DS_Store
+
+.rimworld-file-list.json
+api-key.bin
+terms.json
+api-*.bin
+Discovery/
