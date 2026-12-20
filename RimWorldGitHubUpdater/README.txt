@@ -4,13 +4,99 @@
 기본 언어는 한국어입니다. [설정]의 [언어 / Language]에서 English를 선택하고 [적용]을 누르세요.
 For English, open [설정] (Settings), select English under [언어 / Language], and click [적용] (Apply).
 
+빠른 사용법
+-----------
+• 기존 사용자는 새 폴더에 전체 압축을 풀고 이전 폴더의 UserData만 복사한 뒤 Run-Updater.cmd를 실행합니다.
+• 주소 입력 후 Enter로 등록합니다. Ctrl+F로 검색하고 F5로 전체 새로고침합니다.
+  [일괄 설치·업데이트]는 필터와 관계없이 연결된 Git 주소 전체에 적용합니다.
+  현재 목록에서 원하는 모드만 처리하려면 [등록한 주소] 탭 오른쪽의 파란색 [선택 설치·업데이트]를 누릅니다.
+  업데이트 가능한 모드가 먼저 표시됩니다. 최신 정보를 확인하려면 [상태 새로고침]을 누릅니다.
+  [업데이트만 선택] 또는 [미설치만 선택]은 기존 선택을 해당 그룹으로 바꿉니다.
+  행을 누르면 파란색 체크 표시가 켜지거나 꺼집니다. [선택한 모드만 보기]에서 대상을 검토한 뒤 [선택 실행]을 누르세요.
+  고정한 주소, 수동 선택이 필요한 항목, 검사에서 변경이 확인된 설치본은 일괄 교체하지 않습니다.
+• 검색창 오른쪽의 [조회 실패 재확인]과 [설치 실패 재시도]에는 실패 건수가 표시됩니다.
+  검색이나 필터와 관계없이 등록한 주소 전체에서 해당 유형의 실패 항목을 다시 처리합니다.
+  상단에서 [설치 파일 검사], [호환성·중복 검사], [백업 용량·정리], [작업 기록]을 바로 열 수 있습니다.
+  일괄 진행률은 처리한 항목 수 기준입니다. 개별 다운로드는 받은 바이트를 기준으로 합니다.
+  취소는 다음 진행 확인 시 적용됩니다. 파일 교체가 시작됐으면 현재 작업을 끝낸 뒤 중단합니다.
+• 주소를 눌러 버전 고정, 한 곳만 새로고침, 원본 비교와 재설치를 할 수 있습니다.
+  고정해도 새 버전이 표시되며 직접 업데이트할 수 있습니다.
+  GitHub·GitLab·GitGud 커밋 기록이 있으면 [업데이트 내역]에서 변경된 파일과 커밋을 확인합니다.
+  서버 제한에 따라 일부 기록만 표시될 수 있습니다.
+• [배포 버전 일치]는 저장된 버전과 배포 기록을 비교한 결과입니다. [설치 파일 검사]는 따로 실행합니다.
+  새로 설치한 파일은 SHA-256을 기록합니다. 변경, 추가, 누락이 있으면 표시하고 직접 복구할 수 있습니다.
+  검사 결과는 이번 실행에만 유지됩니다. 검사 전에도 일괄 교체를 막으려면 버전을 고정하세요.
+  예전 설치본에 검사 기록이 없으면 [원본 비교·재설치]를 사용하세요. 직접 수정한 파일은 백업으로 이동합니다.
+  로컬 모드 비교 탭에서도 모드를 우클릭하여 압축파일과 비교하거나 재설치할 수 있습니다.
+  Git 주소에 직접 적용한 ZIP과 현재 원격 배포본이 일치하면 일괄 실행에서 버전 기록을 다시 연결합니다.
+• 호환성 검사는 Mods, Data, 같은 Steam 라이브러리의 Workshop 폴더를 확인합니다.
+  활성 모드만 검사하는 기능은 아닙니다. About.xml의 선언과 실제 게임 동작은 다를 수 있습니다.
+• [설정]의 [로컬 관리]에서 시작 시 자동 정리를 켤 수 있습니다. 기본은 꺼짐입니다.
+  기본 보존 범위는 모드당 최근 3개 및 30일 이내입니다. 두 조건을 모두 벗어난 완료된 백업만 영구 삭제합니다.
+  자동 정리는 마지막 백업, 별도 저장한 폴더, Google Drive에 적용되지 않습니다.
+
+주소 자동 탐색
+--------------
+• [로컬 모드 비교]의 [자동 탐색]은 AI 키 없이도 사용할 수 있습니다.
+  기존 설치 정보와 About.xml을 살피고 GitHub·GitLab·GitGud에 이름과 식별자로 검색합니다.
+  원격 About.xml의 packageId가 일치하는 후보가 한 곳으로 좁혀질 때만 등록합니다.
+  탐색은 설치를 실행하지 않습니다. 식별자 일치만으로 게시자를 보증할 수 없으니 설치 전 주소를 확인하세요.
+• [설정]의 [주소 자동 탐색]에서 시작 시 자동 등록과 AI 사용을 각각 켭니다. 기본은 둘 다 꺼짐입니다.
+  시작 시 탐색 중에도 다른 작업을 할 수 있습니다. 로컬 탭에서 [탐색 중지]를 누를 수 있습니다.
+  AI만 켜면 직접 탐색할 때만 호출합니다. 두 옵션을 켜면 시작할 때도 비용이 발생할 수 있습니다.
+  [검색 실패 시 AI 사용]을 켜고 키를 붙여넣으세요. 제공사를 구분할 수 있으면 모델 목록을 가져옵니다.
+  형식이 비슷한 키는 제공사를 직접 선택합니다. 여러 업체에 키를 돌려 보내지 않습니다.
+  [모델] 목록에서 사용할 모델을 고르고 [적용]을 누르세요. 목록이 길면 [모델 검색]에 일부만 입력해 보세요.
+  모델 조회는 생성 요청을 보내지 않습니다. 서버에 따라 전체 공개 목록을 반환할 수도 있습니다.
+  텍스트 생성에 부적합한 모델은 가능한 범위에서 제외합니다. 계정별 권한과 한도는 실제 요청 시 달라질 수 있습니다.
+  [모델 조회]로 목록을 다시 불러올 수 있습니다. 목록을 제공하지 않는 서버는 모델 ID 입력이 필요할 수 있습니다.
+  키는 제공사와 기본 주소에 맞춰 별도로 저장합니다. [키 삭제]는 현재 선택한 연결에만 적용합니다.
+  기존 OpenAI 키와 모델은 유지합니다. 다른 기기에서는 해당 기기에 사용할 키를 새로 등록하세요.
+• OpenAI, Google Gemini, Anthropic Claude, OpenRouter, DeepSeek, xAI, Groq, Mistral, Cohere,
+  Cerebras, Upstage, Z.ai, Qwen(싱가포르), Together, Fireworks, NVIDIA, Hugging Face를 선택할 수 있습니다.
+  Ollama 또는 LM Studio는 로컬 서버를 먼저 시작합니다. 인증 설정에 따라 키를 생략할 수 있습니다.
+  [직접 연결]에서 OpenAI Chat, Responses, Azure OpenAI v1, Anthropic Messages, Gemini 형식을 고를 수 있습니다.
+  신뢰하는 서버의 API 기본 주소를 입력하세요. 예를 들어 https://example.com/v1 또는 http://127.0.0.1:1234/v1 형식입니다.
+  /models 등 개별 요청 경로나 키를 기본 주소에 넣지 마세요. 외부 서버는 HTTPS 주소만 허용합니다.
+  서버에 맞게 주소와 키를 입력한 뒤 [모델 조회]를 누르세요. 자체 인증·요청 규격은 별도 연동이 필요합니다.
+• AI를 켰을 때만 검색어 요청을 보냅니다.
+  미해결 항목의 이름과 packageId만 한 번에 최대 10건, 탐색당 최대 1회 요청합니다.
+  모델은 검색어만 제안합니다. 반환된 주소로 직접 이동하거나 다운로드하지 않습니다.
+  미해결 항목이 더 있으면 다음 탐색에서 처리합니다. 검색어는 7일간 재사용합니다.
+  이미 전송된 요청은 취소해도 비용이 발생할 수 있습니다. 표시된 토큰은 응답으로 확인된 사용량입니다.
+  키는 Windows 사용자 계정으로 보호하여 LocalAppData의 RimWorldGitHubUpdater/Discovery에 둡니다.
+  탐색 설정과 키, 검색어 캐시는 UserData 및 Drive 백업에서 제외됩니다. 등록된 주소는 기존 백업에 포함됩니다.
+
+Quick guide
+-----------
+Extract to a new folder, copy only UserData from the old version, and run Run-Updater.cmd.
+Press Enter to register, Ctrl+F to search, and F5 to refresh. Batch covers all eligible Git entries.
+Click Select & update next to Batch Install & Update to choose mods from the current view.
+The retry buttons beside search show failure counts and cover all registered entries, including filtered-out mods.
+Use the top bar for file verification, compatibility checks, backup cleanup and activity history.
+Updates appear first. Click Refresh status to check the latest versions. Updates only and Missing only replace the selection.
+Click a row to toggle its blue check. Use Show selected only to review your choices before clicking Run selected.
+Click an address for pinning, change history and comparison. Right-click a local mod to compare with an archive.
+Version matches compares version records. Run Verify files for actual file changes. Older installs need a baseline.
+Changed items detected this session are protected in batch. Pin a mod for lasting protection.
+Automatic cleanup is off by default. If enabled, it permanently removes backups outside both retention limits.
+Find all uses public Git queries. Optional AI suggestions use titles and IDs of up to ten unresolved mods
+in one call per scan. Startup discovery and AI are both off by default. Enabling both can incur charges at startup.
+In Settings > Find sources, paste a key. Pick a provider if the prefix is ambiguous. Choose a text model and Apply.
+List models refreshes the catalog without generating text. Some services show public models regardless of access.
+Custom connections need a trusted API base URL. Only local servers may use HTTP. Keys are saved per connection.
+Only a unique packageId match is registered. Check the publisher before installing.
+
 실행
 ----
-1. ZIP 전체를 압축 해제한 뒤 Run-Updater.exe를 더블클릭합니다.
-   Windows x64, ARM64, 32비트용 Python 3.14.10과 Tcl/Tk가 포함되어 있어
-   인터넷 연결이나 Python 설치 없이 업데이터 창을 열 수 있습니다.
-   runtime 폴더를 Run-Updater.exe와 함께 두세요. 모드 조회와 다운로드에는
-   인터넷이 필요합니다. 포함된 Python 라이선스는 runtime의 각 폴더에 있습니다.
+1. 새 빈 폴더에 ZIP 전체를 풀고 Run-Updater.cmd를 더블클릭합니다.
+   Windows x64와 ARM64에서 별도 Python 설치 없이 실행됩니다.
+   포함된 Python 3.14와 Tcl/Tk는 runtime 안에 있습니다.
+   실행용 CMD는 CPU에 맞는 Python으로 updater.pyw를 엽니다.
+   시작 시 SHA256SUMS.txt로 배포 파일을 비교합니다. UserData는 검사 대상에서 제외합니다.
+   이 검사는 누락과 변경을 확인합니다. 게시자 인증이나 악성코드 검사를 대신하지 않습니다.
+   파일이 변경되었다는 경고가 뜨면 기존 폴더에 덮어쓰지 말고 원본과 출처를 확인하세요.
+   공유할 때는 사용 전 배포 ZIP을 사용하고, UserData나 계정 프로필을 넣지 마세요.
 2. RAR 또는 7z를 사용할 때는
    7-Zip 또는 반디집 중 하나가 필요합니다. 기본 설치 위치와 Windows PATH에서
    7z.exe 또는 bz.exe를 찾습니다. 둘 다 설치돼 있으면 7-Zip을 먼저 사용합니다.
@@ -36,13 +122,22 @@ For English, open [설정] (Settings), select English under [언어 / Language],
    RAR과 7Z를 열려면 7-Zip 또는 반디집이 필요합니다.
 3. 같은 packageId의 모드가 이미 설치되어 있으면 건너뜁니다. 원본 압축파일은 보관됩니다.
 
+경로가 긴 모드
+--------------
+압축 해제, 설치용 복사, 백업 복원 및 임시 파일 정리에 Windows 긴 경로를 사용합니다.
+새로 설치하는 모드의 파일 경로가 260자 이상이면 가능한 범위에서 Mods 바로 아래의
+폴더 이름을 줄입니다. 모드 내부 파일명과 폴더 구조, packageId는 그대로 유지합니다.
+기존 모드를 업데이트할 때는 현재 설치 폴더 이름을 유지합니다.
+내부 경로 자체가 너무 길면 게임이나 탐색기에서 일부 파일을 열지 못할 수 있습니다.
+이 경우 Steam의 저장 공간 설정에서 더 짧은 라이브러리 경로로 게임을 옮겨 보세요.
+
 새 버전으로 설정 옮기기
 ----------------------
 프로그램 폴더의 UserData 폴더에 등록 주소, Mods 경로, 연결된 packageId 및
 마지막 다운로드 기록이 저장됩니다. [설정] → [설정 폴더 열기]로 위치를 확인할 수 있습니다.
 1. 기존 프로그램을 닫습니다.
-2. 기존 프로그램 폴더의 UserData를 새 버전의 Run-Updater.exe 옆에 복사합니다.
-3. 새 버전의 Run-Updater.exe를 실행합니다.
+2. 기존 프로그램 폴더의 UserData만 새 버전의 Run-Updater.cmd 옆에 복사합니다.
+3. 새 버전의 Run-Updater.cmd를 실행합니다.
 
 UserData가 없던 이전 버전은 같은 PC에서 처음 실행할 때
 %LOCALAPPDATA%\RimWorldGitHubUpdater\settings.json을 자동으로 가져옵니다.
@@ -59,9 +154,11 @@ PC를 옮기는 경우에는 그 파일을 새 폴더의 UserData\settings.json�
 • Git 주소는 도메인과 전체 그룹/프로젝트 경로로 구분합니다. 같은 프로젝트의
   브랜치나 릴리스 페이지는 같은 주소로 처리합니다. 연결을 확인하지 못했던
   주소를 다시 등록하면 압축 파일 확인을 재시도합니다.
-• 앱을 열면 저장된 최신 배포 정보와 로컬 설치본을 비교합니다. 목록에는
-  [업데이트 가능]이 먼저, [최신 배포 설치됨]이 마지막에 표시됩니다.
-  [최신 날짜 확인]을 누르면 저장소의 배포 정보를 새로 확인해 목록을 정렬합니다.
+• 앱을 열면 등록된 GitGud 공개 저장소의 최신 커밋을 백그라운드에서 확인합니다.
+  모드 파일을 내려받거나 계정에 로그인하지 않습니다. 다른 서비스는 [최신 날짜 확인]으로 갱신합니다.
+  GitGud 브랜치와 커밋 조회 결과가 다르면 이력의 첫 커밋으로 대조합니다.
+  확인할 수 없는 경우 이전 기록과 조회 실패를 표시합니다. 잠시 후 [최신 날짜 확인]으로 재시도하세요.
+  [업데이트 가능]이 목록 위에, [배포 버전 일치]가 아래에 표시됩니다.
 • 마지막 다운로드는 이 앱에서 압축 파일 설치나 설치본 교체가 성공한 시각입니다.
   Git에서는 master 브랜치의 최신 커밋을 우선 사용합니다. master가 없으면
   main 등 저장소에 설정된 기본 브랜치를 확인합니다. 두 브랜치 모두 찾지
@@ -81,8 +178,8 @@ PC를 옮기는 경우에는 그 파일을 새 폴더의 UserData\settings.json�
 
 GitGud API 조회 또는 다운로드가 막힌 경우
 --------------------------------------------
-GitGud에서 API 조회에 실패하거나 다운로드를 거부하면 해당 행에
-브라우저 다운로드가 표시됩니다. 오른쪽 버튼을 눌러 [브라우저에서 열기]로
+GitGud 조회 오류는 [조회 실패 재확인]으로 재시도할 수 있습니다. 다운로드를 거부하면
+주소 메뉴의 [브라우저 / 파일 적용]에서 [브라우저에서 열기]로
 저장소를 연 뒤, master 또는 기본 브랜치를 고르고 Code 메뉴에서 ZIP을
 받으세요. 릴리스 파일이 필요한 모드는 해당 릴리스에서 받을 수 있습니다.
 다운로드가 끝나면 [받은 파일 선택]을 누르세요. 웹페이지에 로그인이나
@@ -154,16 +251,22 @@ MEGA 공유 링크의 복호화 키는 주소의 일부로 UserData에 저장됩
 LoversLab 계정 다운로드
 -----------------------
 1. 설정의 [다운로드 계정]에서 [로그인 / 계정 열기]를 눌러 LoversLab 사이트에 로그인하세요.
-   로그인 유지를 선택하면 다음 다운로드에도 같은 전용 WebView2 프로필을 사용합니다.
+   Edge 또는 Chrome의 전용 프로필을 사용합니다. 일반 브라우저 창의 로그인은 공유되지 않습니다.
+   로그인 유지(Remember me)를 선택한 다음 로그인하고, 전용 창을 닫으면 상태를 자동으로 확인합니다.
+   이전 WebView2에서만 로그인한 경우에는 전용 창에서 처음 한 번 다시 로그인하세요.
+   이미 전용 창에서 로그인했다면 [상태 확인]을 먼저 누르세요.
+   추가 확인 창이 뜨면 사이트에서 요청하는 확인을 마치고 자동으로 닫힐 때까지 기다리세요.
+   로그아웃 메뉴가 확인되면 이름을 읽지 못해도 [로그인됨 · 계정명 미표시]로 표시됩니다.
 2. LoversLab 모드 주소를 등록하고 목록에서 [자동 다운로드 및 적용]을 누르세요.
    내려받을 파일이 하나이거나 이전에 받은 파일 이름이 후보 하나와 정확히 일치하면 자동으로 다운로드합니다.
    로그인, 약관 동의, 여러 파일 중 선택이 필요한 경우에는 열리는 창에서 직접 진행하세요.
 3. 받은 압축 파일을 확인한 다음 모드를 새로 설치하거나 기존 설치본을 백업하고 업데이트합니다.
    직접 받은 파일은 주소를 누른 뒤 [브라우저 / 파일 적용] → [받은 파일 선택]으로 적용할 수 있습니다.
 
-전용 WebView2 프로필은 %LOCALAPPDATA%\RimWorldGitHubUpdater\LoversLab\WebView2에 있습니다.
-업데이터는 계정 비밀번호나 쿠키를 직접 읽지 않으며, UserData에는 등록 주소와
-모드 설정만 들어 있습니다. 로그아웃은 전용 브라우저에서 사이트 메뉴로 할 수 있습니다.
+전용 프로필은 %LOCALAPPDATA%\RimWorldGitHubUpdater\LoversLab 아래에 있습니다.
+[로그인 / 계정 열기]로 여는 로그인 창에는 브라우저 제어 연결이 없습니다.
+상태 확인과 다운로드는 전용 프로필로 로컬 브라우저에 연결합니다. 사용 후 창을 닫으세요.
+프로필은 UserData에 포함하지 않습니다. [로그아웃]으로 기존 전용 프로필도 삭제할 수 있습니다.
 
 LoversLab에서 받은 파일 적용하기
 -------------------------------
@@ -250,7 +353,7 @@ LoversLab에서 받은 파일 적용하기
 복사와 같이, 새 폴더와 파일에는 Mods 폴더의 상속 권한이 적용됩니다.
 기존 모드가 탐색기에서 열리지 않으면 [로컬 모드 비교] → [폴더 권한 복구]를 누릅니다.
 문제가 있는 폴더를 하나 이상 선택한 뒤 [선택 폴더 복구]를 누르세요. 복구 작업에
-필요한 권한이 거부되면 Run-Updater.exe를 관리자 권한으로 실행하고 다시 시도하세요.
+필요한 권한이 거부되면 Windows에서 해당 모드 폴더의 권한을 확인하세요.
 
 지원 범위
 ---------

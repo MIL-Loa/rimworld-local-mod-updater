@@ -102,6 +102,9 @@ def cli_archive(client, page, folder, progress):
                     if state is not None:
                         progress(state)
                 returncode = process.wait()
+            except UpdateError:
+                stop_download()
+                raise
             finally:
                 timeout.cancel()
     except OSError as error:

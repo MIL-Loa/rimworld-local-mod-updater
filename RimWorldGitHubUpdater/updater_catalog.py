@@ -2,7 +2,7 @@
 import json
 import os
 from collections import Counter
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,7 +13,7 @@ from updater_core import (
     ensure_game_closed, find_mods, load_marker, lookup, loverslab_page, mega_page, repo_slug, repository_key,
     repository_url, update,
 )
-from updater_i18n import tr
+from updater_i18n import tr, tx
 from updater_download_progress import DownloadProgress
 
 CONFIG = Path(__file__).resolve().parent / "UserData" / "settings.json"
@@ -32,6 +32,8 @@ class Registration:
     source_url: str = ""
     share_status: str = ""
     community_packages: tuple[str, ...] = ()
+    pinned: bool = False
+    checked_at: str = field(default="", compare=False)
 
     @property
     def package_ids(self):
@@ -117,9 +119,9 @@ def settings_from_data(data):
             url = repository_url(saved["repo"]) if "repo" in saved else saved["url"]
             repo = repo_slug(url)
             attributes = {field: saved[field] for field in (
-                "package_id", "name", "preferred_package_id", "asset_name", "downloaded_at", "share_status"
+                "package_id", "name", "preferred_package_id", "asset_name", "downloaded_at", "share_status", "checked_at"
             ) if isinstance(saved.get(field), str)}
-            entry = Registration(repo, **attributes)
+            entry = Registration(repo, pinned=saved.get("pinned") is True, **attributes)
             stored_packages = saved.get("community_packages")
             if entry.is_community and not entry.is_community_original and isinstance(stored_packages, list):
                 entry = replace(entry, community_packages=tuple(dict.fromkeys(
@@ -336,30 +338,44 @@ def link_status(entry, installed, root_read):
             return tr("설치됨 · 설치 이후 변경 없음")
         return tr("설치됨 · 배포 날짜 미확인")
     if isinstance(key, str) and key.startswith("zip:"):
+        if not entry.browser_download:
+            return tx("설치됨 · 버전 재연결 필요", "Installed · relink version")
         return tr("설치됨")
     return tr("업데이트 가능") if asset else tr("설치됨")
 
 
-def batch_install(root, entries, progress, *, local=None):
+class BatchCancelled(UpdateError):
+    pass
+
+
+def batch_install(root, entries, progress, *, local=None, all_entries=None, cancel=None, report=None):
     ensure_game_closed()
     installed = local_index(scan_local(root) if local is None else local)
-    packages = Counter(entry.package_id for entry in entries if entry.package_id and not entry.browser_download)
+    packages = Counter(entry.package_id for entry in (all_entries or entries) if entry.package_id and not entry.browser_download)
     results = []
     for index, entry in enumerate(entries, start=1):
+        if cancel and cancel.is_set():
+            break
         heading = tr('일괄 작업 ({0}/{1}) · {2}', index, len(entries), entry.name or entry.repo)
         if index > 1:
             progress(DownloadProgress(None))
         progress(tr('{0} · 배포 확인', heading))
 
         def update_progress(stage):
+            if cancel and cancel.is_set():
+                raise BatchCancelled()
             progress(stage if isinstance(stage, DownloadProgress) else f"{heading} · {stage}")
 
         copies = installed.get(entry.package_id, [])
         results.append(batch_install_entry(root, entry, copies, packages[entry.package_id], update_progress))
+        if report:
+            report(index, len(entries))
     return results
 
 
 def batch_install_entry(root, entry, installed, registrations, progress):
+    if entry.pinned:
+        return BatchResult(entry, tx("고정", "Pinned"))
     if entry.browser_download:
         return BatchResult(entry, tr("건너뜀"), tr("해당 행의 버튼에서 개별 다운로드하거나 파일을 선택하세요."))
     if not entry.package_id:
@@ -372,7 +388,7 @@ def batch_install_entry(root, entry, installed, registrations, progress):
     except Exception as exc:
         return BatchResult(entry, tr("실패"), str(exc) or type(exc).__name__, lookup_ok=False)
 
-    entry = replace(entry, remote=remote)
+    entry = replace(entry, remote=remote, checked_at=datetime.now().astimezone().isoformat())
     asset = direct_asset(entry, remote)
     if asset is None:
         return BatchResult(entry, tr("건너뜀"), tr("행의 버튼에서 사용할 배포 파일을 선택하세요."), lookup_ok=True)
@@ -380,12 +396,27 @@ def batch_install_entry(root, entry, installed, registrations, progress):
         status = link_status(entry, installed, True)
         if status == tr("최신 배포 설치됨"):
             return BatchResult(entry, tr("최신"), lookup_ok=True)
+        if (str(installed[0].marker.get("key","")).startswith("zip:")
+                and repository_key(str(installed[0].marker.get("repo",""))) in entry_repos(entry)):
+            try:
+                diff = update(str(root),remote,asset,progress,expected_package_id=entry.package_id,
+                              preview=True,relink=True)
+                if not any(diff):
+                    return BatchResult(replace(entry,asset_name=asset.name),tr("최신"),lookup_ok=True)
+                return BatchResult(entry,tr("건너뜀"),tx("수동 설치본과 배포본이 다릅니다. 주소 메뉴에서 원본 비교·재설치를 선택하세요.",
+                           "Manual copy differs. Use Compare and reinstall."),lookup_ok=True)
+            except BatchCancelled:
+                return BatchResult(entry,tr("취소"),lookup_ok=True)
+            except Exception as exc:
+                return BatchResult(entry,tr("실패"),str(exc),lookup_ok=True,browser_required=needs_browser_archive(entry,exc))
         if status != tr("업데이트 가능"):
             return BatchResult(entry, tr("건너뜀"), tr("설치본의 배포 버전을 확인할 수 없습니다."), lookup_ok=True)
 
     try:
         _, backup = update(str(root), remote, asset, progress, expected_package_id=entry.package_id,
                            install_new=not installed)
+    except BatchCancelled:
+        return BatchResult(entry, tr("취소"), lookup_ok=True)
     except Exception as exc:
         detail = str(exc) or type(exc).__name__
         browser_required = needs_browser_archive(entry, exc)

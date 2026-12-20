@@ -1,7 +1,6 @@
 """Find cloud files and original images linked in Korean community posts."""
 import base64
 import binascii
-import json
 import re
 import struct
 import tempfile
@@ -20,10 +19,10 @@ from updater_core import (
     API_LIMIT, ARCA_IMAGE_HOSTS, DC_ORIGINAL_HOST, DRIVE_HOST, EXTERNAL_ARCHIVE_SIGNATURE, EXTERNAL_ARCHIVE_TYPES,
     IMAGE_ARCHIVE_SUFFIXES, MAX_DOWNLOAD, MEGA_HOSTS, AllowedRedirect, UpdateError, arca_original_page,
     community_original_page, community_page, copy_archive, drive_page, embedded_archive_header, mega_page,
-    repo_slug, safe_folder_name, update_lock, validate_url,
+    repo_slug, safe_folder_name, validate_url,
 )
 from updater_loverslab_browser import account_folder
-from updater_loverslab_webview import show_loverslab_window
+from updater_browser_pages import browser_page
 from updater_i18n import tr
 
 HEAD_BYTES = 128 * 1024
@@ -376,20 +375,9 @@ def find_cloud_files(value):
 
 def find_browser_originals(value, progress):
     repo, post = community_page(value)
-    base = account_folder("Community")
-    base.mkdir(parents=True, exist_ok=True)
-    progress(tr("브라우저에서 게시글이 보이면 [이 게시글에서 파일 찾기]를 누르세요."))
-    with update_lock(base):
-        result = show_loverslab_window(base / "WebView2", post, mode="community")
-    if result is None:
-        return None
-    try:
-        page = json.loads(result)
-        final_repo, final_post = community_page(page["url"])
-        html = page["html"]
-    except (KeyError, TypeError, ValueError, UpdateError) as error:
-        raise UpdateError(tr("브라우저에서 게시글 정보를 읽지 못했습니다.")) from error
-    if final_repo != repo or not isinstance(html, str):
+    progress(tr("전용 브라우저에서 등록한 게시글을 확인하는 중…"))
+    final_post, html = browser_page("community", repo, post)
+    if community_page(final_post)[0] != repo:
         raise UpdateError(tr("등록한 게시글로 돌아가서 다시 확인하세요."))
     return scan_originals(final_post, html, progress)
 

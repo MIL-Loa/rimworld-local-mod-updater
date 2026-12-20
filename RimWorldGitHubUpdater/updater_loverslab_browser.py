@@ -62,6 +62,21 @@ def installed_browsers():
     return browsers
 
 
+def dedicated_profiles(base):
+    """Use the same preference and fallback order for login, status and downloads."""
+    profiles = []
+    for name, executable in installed_browsers():
+        profiles.append((name, executable, base / name))
+        recovery = base / f"{name}-Recovery"
+        if (recovery / "Default").is_dir():
+            profiles.append((name, executable, recovery))
+    preferred = ""
+    with suppress(OSError, UnicodeError):
+        preferred = (base / "last-browser-profile").read_text(encoding="ascii").strip()
+    profiles.sort(key=lambda item: ((item[2] / "Default").is_dir(), item[2].name == preferred), reverse=True)
+    return profiles
+
+
 def installed_browser():
     return installed_browsers()[0]
 
@@ -173,6 +188,8 @@ def connect_browser(process, port_file):
 def account_browser(executable, profile, *, visible):
     endpoint = profile / "DevToolsActivePort"
     try:
+        if is_link(profile) or is_link(profile / "Default"):
+            raise BrowserStartError(tr("전용 브라우저 프로필을 준비하지 못했습니다."))
         profile.mkdir(parents=True, exist_ok=True)
         endpoint.unlink(missing_ok=True)
     except OSError as error:
@@ -180,6 +197,8 @@ def account_browser(executable, profile, *, visible):
     options = [str(executable), f"--user-data-dir={profile}", "--remote-debugging-port=0",
                "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check",
                "--disable-background-mode"]
+    if profile.parent.name == "LoversLab":
+        options.append("--profile-directory=Default")
     if not visible:
         options.append("--headless=new")
     try:
@@ -229,12 +248,16 @@ def downloaded_file(folder, guid, filename):
     return file if target == file else file.rename(target)
 
 
-def receive_archive(browser, page_url, key, folder, preferred, visible, progress, *, drive=False, mega=False):
+def blank_page(browser):
     tabs = browser.call("Target.getTargets")["targetInfos"]
     tab = next((item for item in tabs if item["type"] == "page" and item["url"] == "about:blank"), None)
     if not tab:
         raise UpdateError(tr("다운로드용 브라우저 탭을 찾지 못했습니다."))
-    session = browser.call("Target.attachToTarget", {"targetId": tab["targetId"], "flatten": True})["sessionId"]
+    return browser.call("Target.attachToTarget", {"targetId": tab["targetId"], "flatten": True})["sessionId"]
+
+
+def receive_archive(browser, page_url, key, folder, preferred, visible, progress, *, drive=False, mega=False):
+    session = blank_page(browser)
     browser.call("Browser.setDownloadBehavior", {"behavior": "allowAndName", "downloadPath": str(folder),
                                                   "eventsEnabled": True})
     page = browser.call("Page.navigate", {"url": page_url}, session=session)
@@ -248,6 +271,8 @@ def receive_archive(browser, page_url, key, folder, preferred, visible, progress
     current_key = None
     report_at = 0
     while time.monotonic() < deadline:
+        if check := getattr(progress, "check_cancel", None):
+            check()
         if not guid and not (drive or mega):
             state = browser.evaluate(PAGE_STATE, session)
             if isinstance(state, dict):
@@ -314,23 +339,11 @@ def receive_archive(browser, page_url, key, folder, preferred, visible, progress
 def download_with_account(url, preferred, progress, *, visible=False):
     key, page = loverslab_page(url)
     base = account_folder()
-    installed = installed_browsers()
     downloads = base / "Downloads"
     downloads.mkdir(parents=True, exist_ok=True)
     with update_lock(base), tempfile.TemporaryDirectory(prefix="Download-", dir=downloads) as scratch:
         preference = base / "last-browser-profile"
-        last_profile = ""
-        with suppress(OSError, UnicodeError):
-            last_profile = preference.read_text(encoding="ascii").strip()
-        profiles = []
-        for name, executable in installed:
-            primary = base / name
-            recovery = base / f"{name}-Recovery"
-            profiles.append((name, executable, primary))
-            if (recovery / "Default").is_dir():
-                profiles.append((name, executable, recovery))
-        profiles.sort(key=lambda candidate: (candidate[2].name == last_profile,
-                                               (candidate[2] / "Default").is_dir()), reverse=True)
+        profiles = dedicated_profiles(base)
         if not visible:
             profiles = [candidate for candidate in profiles if (candidate[2] / "Default").is_dir()]
             if not profiles:

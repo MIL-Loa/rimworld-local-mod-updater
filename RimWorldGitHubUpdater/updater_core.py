@@ -1,6 +1,7 @@
 """Git repository lookup and transactional RimWorld mod installation."""
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -16,9 +17,11 @@ import zipfile
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from uuid import uuid4
-from updater_i18n import tr
+from updater_i18n import tr, tx
+import threading
+from concurrent.futures import Future
 from updater_download_progress import DownloadProgress
 
 MARKER = ".rimworld-github-updater.json"
@@ -80,6 +83,10 @@ INVALID_FOLDER_CHARS = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
 
 
 class UpdateError(Exception):
+    pass
+
+
+class Cancelled(UpdateError):
     pass
 
 
@@ -370,14 +377,59 @@ class AllowedRedirect(urllib.request.HTTPRedirectHandler):
 
 def request(url, accept, hosts=GITHUB_HOSTS):
     validate_url(url, hosts)
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "RimWorld-Git-Updater/3.0",
-        "Accept": accept,
-    })
+    headers = {"User-Agent": "RimWorld-Git-Updater/3.1", "Accept": accept}
+    if accept in ("application/json", "application/vnd.github+json"):
+        headers["Cache-Control"] = "no-cache"
+    req = urllib.request.Request(url, headers=headers)
     return urllib.request.build_opener(AllowedRedirect(hosts)).open(req, timeout=30)
 
 
+# Share live requests, cache only project metadata. A branch/tip is always read fresh.
+_api_lock = threading.Lock()
+_inflight = {}
+_projects = {}
+
+
 def api_json(path, missing=False, *, host="github.com", probe=False):
+    key = (host, path, missing, probe)
+    project = host == "gitgud.io" and re.fullmatch(r"api/v4/projects/[^/]+", path)
+    with _api_lock:
+        if project and key in _projects and time.monotonic() < _projects[key][0]:
+            return _projects[key][1]
+        future = _inflight.get(key)
+        leader = future is None
+        if leader:
+            future = _inflight[key] = Future()
+    if not leader:
+        return future.result()
+    try:
+        for attempt in range(2):
+            try:
+                data = _api_once(path, missing, host=host, probe=probe)
+                break
+            except UpdateError as exc:
+                cause = exc.__cause__
+                transient = (cause.code in (408, 500, 502, 503, 504)
+                             if isinstance(cause, urllib.error.HTTPError) else isinstance(cause, OSError))
+                if attempt or not transient:
+                    raise
+                time.sleep(0.6)
+        if project and isinstance(data, dict) and data.get("id"):
+            with _api_lock:
+                if len(_projects) >= 512:
+                    _projects.clear()
+                _projects[key] = time.monotonic() + 300, data
+        future.set_result(data)
+        return data
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
+    finally:
+        with _api_lock:
+            del _inflight[key]
+
+
+def _api_once(path, missing=False, *, host="github.com", probe=False):
     origin = "api.github.com" if host == "github.com" else host
     accept = "application/vnd.github+json" if host == "github.com" else "application/json"
     try:
@@ -494,6 +546,21 @@ def gitlab_assets(host, project_path, release, commit):
     return tuple(assets)
 
 
+def gitgud_head(api, branch, commit):
+    """Check a branch against its tip. Never choose a release by comparing author dates."""
+    branch_sha = commit_sha(commit["id"])
+    ref = urllib.parse.quote(branch, safe="")
+    latest = api_json(f"{api}/repository/commits/{ref}?stats=false", host="gitgud.io")
+    latest_sha = commit_sha(latest["id"])
+    if branch_sha == latest_sha:
+        return latest
+    # During a push, or with an out-of-date response, consult the history in topological order.
+    history = api_json(f"{api}/repository/commits?ref_name={ref}&order=topo&per_page=1", host="gitgud.io")
+    if isinstance(history, list) and history and commit_sha(history[0]["id"]) in {branch_sha, latest_sha}:
+        return history[0]
+    raise UpdateError(tr("GitGud의 브랜치와 커밋 기록이 다릅니다. 잠시 후 다시 확인하세요."))
+
+
 def lookup_gitlab(host, path, project):
     project_id = str(project.get("id", ""))
     if not project_id.isascii() or not project_id.isdecimal():
@@ -504,8 +571,12 @@ def lookup_gitlab(host, path, project):
     assets = ()
     if selected:
         branch, commit = selected
+        if host == "gitgud.io":
+            commit = gitgud_head(api, branch, commit)
         sha = commit_sha(commit["id"])
         label, date = branch_label(branch, sha), commit["committed_date"]
+        if not isinstance(date, str) or datetime.fromisoformat(date.replace("Z", "+00:00")).tzinfo is None:
+            raise UpdateError(tr("저장소의 커밋 정보를 확인할 수 없습니다."))
     else:
         release = api_json(f"{api}/releases/permalink/latest", missing=True, host=host)
         if not release or release.get("upcoming_release"):
@@ -568,7 +639,12 @@ def lookup(value):
             project_path = urllib.parse.quote(path, safe="")
             project = api_json(f"api/v4/projects/{project_path}", missing=True, host=host, probe=host not in GITLAB_HOSTS)
             if isinstance(project, dict) and "id" in project and "default_branch" in project:
-                return lookup_gitlab(host, path, project)
+                try:
+                    return lookup_gitlab(host, path, project)
+                except (UpdateError, TypeError, KeyError, ValueError):
+                    with _api_lock:
+                        _projects.pop((host, f"api/v4/projects/{project_path}", True, False), None)
+                    raise
         if host not in GITLAB_HOSTS and path.count("/") == 1:
             project = api_json(f"api/v1/repos/{path}", missing=True, host=host, probe=host not in GITEA_HOSTS)
             if isinstance(project, dict) and "default_branch" in project:
@@ -611,6 +687,13 @@ def download(asset, destination, progress=None):
         raise UpdateError(tr('다운로드 실패 (HTTP {0}). 날짜를 다시 확인한 뒤 시도하세요.', exc.code)) from exc
 
 
+def require_space(directory, size):
+    free = shutil.disk_usage(directory).free
+    if size > free:
+        raise UpdateError(tx("디스크 공간 부족 · 필요 {0:.1f} MiB / 여유 {1:.1f} MiB",
+                             "Low disk space · need {0:.1f} MiB / free {1:.1f} MiB", size / CHUNK, free / CHUNK))
+
+
 def copy_archive(source, destination, *, progress=None):
     digest = hashlib.sha256()
     size = 0
@@ -622,6 +705,8 @@ def copy_archive(source, destination, *, progress=None):
         if isinstance(length, str) and re.fullmatch(r"[0-9]{1,16}", length.strip()):
             total = int(length)
         read = getattr(source, "read1", read)
+        if total:
+            require_space(destination.parent, total)
         progress(DownloadProgress(0, total))
     with destination.open("xb") as output:
         for chunk in iter(lambda: read(CHUNK), b""):
@@ -660,6 +745,31 @@ def parse_about(data):
 
 def is_link(path):
     return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def io_path(path):
+    """Use extended absolute paths for deep trees without changing saved or displayed paths."""
+    if not isinstance(path, PureWindowsPath) or not path.is_absolute():
+        return path
+    raw = str(path)
+    if raw.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    raw = ntpath.normpath(raw)
+    if raw.startswith("\\\\"):
+        return type(path)("\\\\?\\UNC\\" + raw[2:])
+    return type(path)("\\\\?\\" + raw)
+
+
+@contextmanager
+def archive_workspace(parent, prefix):
+    # TemporaryDirectory also needs the prefix when removing deeply nested files.
+    # Keep conventional paths for external archivers and archive callbacks.
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=io_path(parent)) as scratch:
+        yield parent / Path(scratch).name
+
+
+def windows_units(text):
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
 def installed_info(folder):
@@ -748,6 +858,8 @@ def member_path(value):
     parts = tuple(value.split("/"))
     if not all(safe_folder_name(part) for part in parts):
         raise UpdateError(tr("압축 파일에 윈도우에서 사용할 수 없는 경로가 있습니다."))
+    if any(len(part) * 2 > 255 and windows_units(part) > 255 for part in parts):
+        raise UpdateError(tr("압축 파일 안의 개별 파일명 또는 폴더명이 Windows의 255자 제한을 초과합니다. {0}", value))
     return parts
 
 
@@ -861,6 +973,7 @@ def bandizip_members(listing):
 
 
 def verify_extracted_members(folder, expected):
+    folder = io_path(folder)
     members = {}
     total = 0
     allowed_dirs = {key[:index] for key in expected for index in range(1, len(key))}
@@ -1009,7 +1122,7 @@ def prepare_local_archive(path, *, source_repo, file_identity=""):
     with ExitStack() as resources:
         scratch = resources.enter_context(tempfile.TemporaryDirectory(prefix="RimWorldGitHubUpdater-"))
         snapshot = Path(scratch) / "archive"
-        with path.open("rb") as source:
+        with io_path(path).open("rb") as source:
             digest = copy_archive(source, snapshot)
         # Distinguish archives with the same mod folder name and no About.xml.
         mod_identity = (f"{source_repo}\0{hashlib.sha256(file_identity.encode()).hexdigest()}"
@@ -1074,8 +1187,7 @@ def open_mod_archive(path, *, allow_embedded=False):
                 raise UpdateError(tr("ZIP 압축 파일이 손상되었습니다. 원본 파일을 다시 받아 주세요.")) from exc
             return
 
-    with tempfile.TemporaryDirectory(prefix="unpack-", dir=path.parent) as scratch:
-        folder = Path(scratch)
+    with archive_workspace(path.parent, "unpack-") as folder:
         if offset:
             extracted_archive = folder / ("embedded.7z" if kind == "7z" else "embedded.rar")
             with path.open("rb") as source:
@@ -1174,6 +1286,7 @@ def unpack_mod(archive, members, prefix, stage, incoming, current=None, folder=N
     if not any(CONTENT_FOLDERS.intersection(parts[:-1]) for parts in files):
         raise UpdateError(tr("압축 파일에 림월드에서 읽을 모드 파일이 없습니다."))
     if current is not None:
+        folder = io_path(folder)
         incoming_has_dll = any("assemblies" in parts[:-1] and parts[-1].endswith(".dll") for parts in files)
         installed_has_dll = any(
             "assemblies" in {part.casefold() for part in path.relative_to(folder).parts[:-1]}
@@ -1183,8 +1296,12 @@ def unpack_mod(archive, members, prefix, stage, incoming, current=None, folder=N
             raise UpdateError(tr("기존 모드의 Assemblies DLL이 압축 파일에 없습니다. 빌드된 배포 파일을 선택하세요."))
         if "1.7" in current.versions and incoming.versions and "1.7" not in incoming.versions:
             raise UpdateError(tr("선택한 압축 파일의 About.xml에는 RimWorld 1.7 지원이 표시되어 있지 않습니다."))
+    require_space(stage.parent, 2 * sum(item.file_size for _, item in payload) + 2 * CHUNK)
     stage.mkdir()
+    longest = len(MARKER)
     for parts, entry in payload:
+        if current is None:
+            longest = max(longest, windows_units("\\".join(parts)))
         if incoming.generated_about and parts[0].casefold() == "about":
             parts = ("About", *parts[1:])
         output = stage.joinpath(*parts)
@@ -1206,6 +1323,7 @@ def unpack_mod(archive, members, prefix, stage, incoming, current=None, folder=N
             ET.ElementTree(metadata).write(file, encoding="utf-8", xml_declaration=True)
     if installed_info(stage).package_id != incoming.package_id:
         raise UpdateError(tr("압축을 푼 모드의 packageId를 다시 확인할 수 없습니다."))
+    return longest
 
 
 def ensure_game_closed():
@@ -1220,11 +1338,12 @@ def ensure_game_closed():
 
 @contextmanager
 def copy_for_install(source, root, package_id):
+    source = io_path(source)
     incoming = installed_info(source)
     if incoming.package_id != package_id:
         raise UpdateError(tr("복사할 모드의 packageId가 일치하지 않습니다."))
     # Create the copy as a direct child of Mods. A rename from the extraction directory would retain its ACL.
-    staged = root / f"{INSTALL_COPY_PREFIX}{uuid4().hex}"
+    staged = io_path(root / f"{INSTALL_COPY_PREFIX}{uuid4().hex}")
     try:
         staged.mkdir()
     except PermissionError as exc:
@@ -1492,17 +1611,36 @@ def swap_mod(stage, target, info, store):
     return previous
 
 
-def install_mod(source, root, info, original_folder=""):
+def install_folder_name(root, stem, preferred, occupied, longest):
+    # Keep the final path usable in non-long-path-aware readers when possible.
+    # Count both separators and leave room for the terminating NUL.
+    limit = 259 - windows_units(str(root)) - 2 - longest if longest else 255
+    if limit < 1:
+        limit = 255  # Even a one-character name cannot help. Preserve the payload.
+    if (safe_folder_name(preferred) and not INSTALL_COPY_NAME.fullmatch(preferred)
+            and preferred.casefold() not in occupied and windows_units(preferred) <= limit):
+        return preferred
+    # stem is sanitized ASCII, so slices cannot split a UTF-16 surrogate pair.
+    number = 1
+    while True:
+        suffix = "" if number == 1 else f"-{number}"
+        if len(suffix) >= limit:
+            name = str(number)
+        else:
+            name = stem[:limit - len(suffix)].rstrip(".") + suffix
+        if not safe_folder_name(name) or INSTALL_COPY_NAME.fullmatch(name):
+            name = "m" + name[1:]
+        if name.casefold() not in occupied:
+            return name
+        number += 1
+
+
+def install_mod(source, root, info, original_folder="", *, longest=0):
     stem = re.sub(r"[^a-z0-9._-]+", "-", info.package_id).strip("._-")[:100].rstrip(".") or "RimWorld-mod"
     if not safe_folder_name(stem):
         stem = f"mod-{stem}"
     occupied = {folder.name.casefold() for folder in root.iterdir()}
-    name = (original_folder if safe_folder_name(original_folder) and not INSTALL_COPY_NAME.fullmatch(original_folder)
-            and original_folder.casefold() not in occupied else stem)
-    suffix = 2
-    while name.casefold() in occupied:
-        name = f"{stem}-{suffix}"
-        suffix += 1
+    name = install_folder_name(root, stem, original_folder, occupied, longest)
     target = root / name
     with copy_for_install(source, root, info.package_id) as stage:
         ensure_game_closed()
@@ -1558,6 +1696,8 @@ def list_backups(value):
 
 
 def validate_mod_tree(directory, *, changing_permissions=False):
+    directory = io_path(directory)
+
     def raise_walk_error(error):
         raise error
 
@@ -1608,7 +1748,7 @@ def delete_tree(target, store):
         detached.rmdir()
         raise
     try:
-        shutil.rmtree(detached, onexc=retry_readonly_delete)
+        shutil.rmtree(io_path(detached), onexc=retry_readonly_delete)
     except OSError as exc:
         raise UpdateError(tr('목록에서 제거했지만 일부 파일을 지우지 못했습니다. 남은 파일: {0}\n{1}', detached, exc)) from exc
 
@@ -1648,8 +1788,70 @@ def delete_installed(value, folder, package_id):
         delete_tree(folder, store)
 
 
+FILE_LIST = ".rimworld-file-list.json"
+
+
+def tree_files(folder):
+    folder = io_path(folder)
+    def fail(exc):
+        raise exc
+    if is_link(folder):
+        raise UpdateError(tx("연결된 폴더입니다.", "Linked folder."))
+    for base, dirs, files in os.walk(folder, onerror=fail):
+        for name in dirs + files:
+            path = Path(base) / name
+            if is_link(path):
+                raise UpdateError(tx("연결 파일이 있습니다.", "Linked file detected."))
+        for name in files:
+            path = Path(base) / name
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise UpdateError(tx("일반 파일이 아닙니다.", "Unexpected special file."))
+            yield path, path.relative_to(folder).as_posix()
+
+
+def hashes(folder):
+    result = {}
+    for path, name in tree_files(folder):
+        if name.casefold() not in (FILE_LIST, MARKER):
+            with path.open("rb") as stream:
+                result[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return result
+
+
+def changes(before, after):
+    return (sorted(before.keys() - after.keys()),
+            sorted(k for k in before.keys() & after.keys() if before[k] != after[k]),
+            sorted(after.keys() - before.keys()))
+
+
+def integrity(folder):
+    file = io_path(folder) / FILE_LIST
+    if is_link(file) or not file.is_file() or file.stat().st_size > 64 * CHUNK:
+        return None
+    saved = json.loads(file.read_bytes())
+    if not isinstance(saved, dict) or not saved or not all(isinstance(v, str) for v in saved.values()):
+        return None
+    return changes(saved, hashes(folder))
+
+
+def save_record(folder, name, data):
+    path = io_path(folder)
+    target = path / name
+    if is_link(target):
+        raise UpdateError(tx("연결된 기록 파일입니다.","Linked record file."))
+    tmp = path / (".tmp-" + uuid4().hex)
+    try:
+        with tmp.open("x", encoding="utf-8") as out:
+            json.dump(data,out,ensure_ascii=False,separators=(",",":"))
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def update(value, remote, asset, progress=lambda stage: None, *, expected_package_id=None,
-           local_zip=None, install_new=False, archive_applied=None, prepared=None):
+           local_zip=None, install_new=False, archive_applied=None, prepared=None, force=False, preview=False, relink=False, snapshot=None):
+    if preview and install_new:
+        raise UpdateError(tx("비교할 설치본이 없습니다.", "No installed copy to compare."))
     if (local_zip is not None or install_new) and not expected_package_id:
         raise UpdateError(tr("압축 파일을 적용하기 전에 대상 모드를 연결하세요."))
     if prepared is not None and (prepared.source != local_zip or prepared.source_repo != remote.repo):
@@ -1662,17 +1864,23 @@ def update(value, remote, asset, progress=lambda stage: None, *, expected_packag
     store.mkdir(exist_ok=True)
     with update_lock(store):
         recover_pending(store, root)
-        with tempfile.TemporaryDirectory(prefix="download-", dir=store) as scratch:
-            work = Path(scratch)
+        with archive_workspace(store, "download-") as work:
             archive_path = work / "archive"
             if local_zip is None:
-                progress(tr('{0}에서 압축 파일을 내려받는 중…', asset.source_host))
-                download(asset, archive_path, progress)
+                if snapshot is not None and snapshot and not preview:
+                    handle, digest = snapshot[0]
+                    with handle:
+                        handle.seek(0)
+                        if copy_archive(handle, archive_path) != digest:
+                            raise UpdateError(tx("비교한 원본이 변경되었습니다.", "Preview archive changed."))
+                else:
+                    progress(tr('{0}에서 압축 파일을 내려받는 중…', asset.source_host))
+                    download(asset, archive_path, progress)
                 release_date = remote.date
             else:
                 if prepared is None:
                     progress(tr("선택한 압축 파일을 읽는 중…"))
-                    with local_zip.open("rb") as source:
+                    with io_path(local_zip).open("rb") as source:
                         digest = copy_archive(source, archive_path)
                 else:
                     archive_path, digest = prepared.path, prepared.digest
@@ -1700,13 +1908,35 @@ def update(value, remote, asset, progress=lambda stage: None, *, expected_packag
                     generated_install = marker.get("generated_about") is True
                     if generated_install != incoming.generated_about or (incoming.generated_about and not same_repo):
                         raise PackageMismatch(tr("자동 생성된 About.xml을 쓰는 모드는 같은 출처의 설치본만 교체할 수 있습니다."))
-                    if same_repo and marker.get("key") == asset.key:
+                    if not (force or preview) and same_repo and marker.get("key") == asset.key:
                         if local_zip is not None and archive_applied is not None:
                             archive_applied(archive_path, asset.name, digest)
                         return incoming.name, None
-                stage = work / "mod"
+                stage = io_path(work / "mod")
                 archive, members, _ = payloads[prefix[0]]
-                unpack_mod(archive, members, prefix[1:], stage, incoming, current, folder)
+                longest = unpack_mod(archive, members, prefix[1:], stage, incoming, current, folder)
+            contents = hashes(stage)
+            if preview:
+                diff = changes(hashes(folder), contents)
+                if snapshot is not None and local_zip is None:
+                    # Retain the exact compared bytes until the user decides, without another network request.
+                    temp = tempfile.TemporaryFile(dir=store)
+                    try:
+                        with archive_path.open("rb") as stream:
+                            shutil.copyfileobj(stream,temp,CHUNK)
+                        temp.seek(0)
+                        snapshot.append((temp,hashlib.file_digest(temp,"sha256").hexdigest()))
+                    except BaseException:
+                        temp.close()
+                        raise
+                if relink and same_repo and local_zip is None and not any(diff):
+                    progress(tx("파일 일치 · 버전 연결 중…","Matched files · linking version…"))
+                    save_record(folder,FILE_LIST,contents)
+                    save_record(folder,MARKER,dict(marker,key=asset.key,repo=remote.repo,label=remote.label,
+                                                  date=remote.date,asset=asset.name))
+                return diff
+            with (stage / FILE_LIST).open("x", encoding="utf-8") as stream:
+                json.dump(contents, stream, ensure_ascii=False, separators=(",", ":"))
             with (stage / MARKER).open("x", encoding="utf-8") as file:
                 marker = {"repo": remote.repo, "key": asset.key, "label": remote.label,
                           "date": release_date, "asset": asset.name,
@@ -1716,7 +1946,8 @@ def update(value, remote, asset, progress=lambda stage: None, *, expected_packag
                 json.dump(marker, file, ensure_ascii=False)
             if install_new:
                 progress(tr("로컬 Mods 폴더에 새 모드를 설치하는 중…"))
-                install_mod(stage, root, incoming, original_folder=incoming.name if incoming.generated_about else "")
+                install_mod(stage, root, incoming, original_folder=incoming.name if incoming.generated_about else "",
+                            longest=longest)
                 backup = None
             else:
                 progress(tr("기존 모드를 백업하고 새 파일로 교체하는 중…"))

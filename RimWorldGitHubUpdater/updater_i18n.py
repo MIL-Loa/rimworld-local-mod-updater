@@ -59,3 +59,8 @@ def share_text(label):
     if _language == "en" and label.startswith("공유 링크 일부 만료·삭제 (") and label.endswith(")"):
         return tr("공유 링크 일부 만료·삭제 ({0})", label.split("(", 1)[1][:-1])
     return tr(label)
+
+
+def tx(ko, en, *args):
+    text = en if get_language() == "en" else ko
+    return text.format(*args) if args else text

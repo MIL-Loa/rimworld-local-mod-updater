@@ -1,5 +1,6 @@
 """Windows desktop interface for the RimWorld mod updater."""
 import os
+import json
 import queue
 import stat
 import threading
@@ -12,6 +13,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
+
+if __name__ == "__main__" and (Path(__file__).resolve().parent / "runtime").is_dir():
+    try:
+        from verify_release import verify
+        verify(Path(__file__).resolve().parent)
+    except (OSError, ValueError, ImportError) as error:
+        messagebox.showerror("RimWorld Local Mod Updater",
+                             f"배포 파일이 없거나 변경되었습니다. 새 폴더에 압축을 풀어 주세요.\n"
+                             f"Missing or changed file. Extract the release to a new folder.\n\n{error}")
+        raise SystemExit(1)
 
 from updater_catalog import (
     CONFIG, LEGACY_CONFIG, Registration, batch_install, direct_asset, is_current, latest_date, link_status, load_settings,
@@ -28,8 +39,8 @@ from updater_core import (
 )
 from updater_loverslab import lookup_loverslab
 from updater_loverslab_browser import BrowserInteractionRequired, account_folder, download_with_account, tidy_account_download
-from updater_loverslab_webview import (
-    WebViewUnavailable, connect_loverslab_account, download_loverslab_webview, lookup_loverslab_session,
+from updater_browser_pages import (
+    connect_loverslab_account, lookup_loverslab_session,
     loverslab_account_status,
 )
 from updater_accounts import connect_mega_account, disconnect_download_account, drive_download_account_status, mega_account_status
@@ -47,6 +58,13 @@ from updater_cloud_backup import (
 )
 from updater_i18n import LANGUAGES, PREFERENCE, get_language, read_language, release_text, share_text, tr, use_language
 from updater_download_progress import DownloadProgress
+import updater_auto as auto
+import updater_ai as ai_api
+from updater_ai_ui import ModelPicker
+from updater_selection import BatchPicker, eligible as batch_keys
+import updater_tools as tools
+from updater_i18n import tx
+from updater_core import integrity, Cancelled
 
 BG = "#edf2f6"
 PANEL = "#ffffff"
@@ -292,6 +310,15 @@ class MultiChoiceDialog(ChoiceDialog):
     def buttonbox(self):
         buttons = ttk.Frame(self, padding=(12, 0, 12, 10))
         buttons.pack(fill="x")
+        def select(all_items):
+            if all_items:
+                self.choices.selection_set(0,"end")
+            else:
+                self.choices.selection_clear(0,"end")
+            self.choices.event_generate("<<ListboxSelect>>")
+        if not self.all_action:
+            ttk.Button(buttons,text=tx("전체 선택","Select all"),command=lambda:select(True)).pack(side="left")
+            ttk.Button(buttons,text=tx("전체 해제","Clear all"),command=lambda:select(False)).pack(side="left")
         if self.all_action:
             ttk.Button(buttons, text=self.all_action, command=self.choose_all).pack(side="left", padx=(0, 6))
         confirm = ttk.Button(buttons, text=self.action, command=self.ok, style="Primary.TButton", state="disabled")
@@ -498,7 +525,7 @@ class RegistryRow:
         for gesture in ("<ButtonRelease-1>", "<ButtonRelease-3>", "<Return>", "<space>"):
             self.address.bind(gesture, lambda event: app.show_address_menu(event, key))
         self.labels = tuple(ttk.Label(frame, padding=(8, 7), wraplength=width - 15) for width, _ in COLUMNS[1:4])
-        self.remove = ttk.Button(frame, text=tr("삭제"), command=lambda: app.remove(key))
+        self.remove = ttk.Button(frame, text=tr("삭제"), width=0, command=lambda: app.remove(key))
         self.action = ttk.Button(frame, style="Primary.TButton", command=lambda: app.row_action(key))
         self.cells = (identity, *self.labels, self.remove, self.action)
         self.separator = ttk.Separator(frame)
@@ -546,8 +573,8 @@ class UpdaterApp:
         self.root.tk.call("::msgcat::mclocale", get_language())
         self.root.title(tr("림월드 로컬 모드 업데이터"))
         self.root.configure(background=BG)
-        self.root.minsize(910, 570)
-        self.root.geometry("1030x655")
+        self.root.minsize(930, 570)
+        self.root.geometry("1060x680")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(2, weight=1)
@@ -560,6 +587,8 @@ class UpdaterApp:
         self.local_by_package = {}
         self.table_mods = {}
         self.lookup_errors = set()
+        self.pending_heads = set()
+        self.head_cancel = threading.Event()
         self.browser_archive_required = set()
         self.root_path = None
         self.busy = False
@@ -574,10 +603,511 @@ class UpdaterApp:
         except (OSError, UpdateError) as error:
             self.cloud_error = str(error)
 
+        self.init_extras()
         self.configure_styles()
         self.build()
+        self.begin_head_checks()
         self.reload_local(show_status=False)
         self.poll_timer = self.root.after(70, self.poll)
+
+    def init_extras(self):
+        self.checks = {}
+        self.recent_accounts = {}
+        self.retry_keys = set()
+        self.failure_details = {}
+        self.filter_mode = tk.StringVar(value="all")
+        self.cancel_action = None
+        self.options_path = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "RimWorldGitHubUpdater" / "Discovery"
+        self.options = tools.read_json(self.options_path / "options.json")
+        self.activity = []
+        self.discovery = None
+        self.discovery_result = None
+        self.scheduled = True
+        self.visible_keys = set()
+
+    def extra_controls(self, search, footer):
+        self.retry_checks_button = ttk.Button(search, command=self.retry_checks, style="Retry.TButton")
+        self.retry_batch_button = ttk.Button(search, command=self.retry_batch, style="Retry.TButton")
+        self.retry_checks_button.grid(row=0, column=4, padx=(8, 5))
+        self.retry_batch_button.grid(row=0, column=5)
+        self.filters = ttk.Frame(self.reg_tab, style="Panel.TFrame")
+        self.filters.grid(row=0, column=0, sticky="ew", padx=7, pady=3)
+        self.filter_items = {}
+        for key, title in (("all",tx("전체","All")), ("updates",tx("업데이트","Updates")),
+                           ("missing",tx("미설치","Missing")), ("errors",tx("확인 필요","Check")),
+                           ("issues",tx("파일 변경","Changes")), ("pinned",tx("고정","Pinned"))):
+            item = ttk.Radiobutton(self.filters, variable=self.filter_mode, value=key,
+                                   command=self.search_registry, style="Toolbutton")
+            item.pack(side="left", padx=1)
+            self.filter_items[key] = item, title
+        self.unlinked_button = ttk.Button(self.filters, command=self.unlinked)
+        self.unlinked_button.pack(side="right")
+        self.stop = ttk.Button(footer, text=tr("취소"), command=self.stop_task)
+        self.overall = ttk.Label(footer, style="Muted.TLabel")
+        self.root.bind("<Control-f>", self.focus_search)
+        self.root.bind("<F5>", lambda _: self.refresh_dates())
+
+    def focus_search(self, event=None):
+        if self.cloud_window and self.cloud_window.winfo_exists():
+            return
+        self.tabs.select(self.reg_tab)
+        self.registry_search.focus_set()
+        self.registry_search.selection_range(0, "end")
+
+    def unlinked(self):
+        self.filter_missing.set(True)
+        self.tabs.select(self.local_tab)
+        self.render_local()
+
+    def reset_search(self):
+        self.filter_mode.set("all")
+        self.registry_query.set("")
+
+    def filter_rows(self, registry, unregistered):
+        def keys(row):
+            entry, installed, _, status = row
+            yield "all"
+            if entry.pinned:
+                yield "pinned"
+            if any(pkg in self.checks for pkg in entry.package_ids):
+                yield "issues"
+            if status == tr("업데이트 가능"):
+                yield "updates"
+            if status == tr("설치본 없음"):
+                yield "missing"
+            if (entry.key in self.lookup_errors or entry.key in self.retry_keys or not entry.package_id or
+                    len(installed) > 1 or (entry.share_status and entry.share_status != AVAILABLE)
+                    or (installed and not entry.browser_download and not str(installed[0].marker.get("key","")).startswith(("commit:","asset:","tag:"))
+                        and status != tr("최신 배포 설치됨"))):
+                yield "errors"
+        rows = [(r,set(keys(r))) for r in registry]
+        counts = Counter(k for _, ks in rows for k in ks)
+        for k, (widget, label) in self.filter_items.items():
+            widget.configure(text=f"{label} {counts[k]}")
+        self.unlinked_button.configure(text=tx("주소 없음 {0} ›", "Unlinked {0} ›", unregistered))
+        mode = self.filter_mode.get()
+        return [r for r, ks in rows if mode in ks]
+
+    def stop_task(self):
+        if self.cancel_action:
+            self.cancel_action.set()
+            self.stop.configure(state="disabled")
+            self.set_status(tx("안전하게 중지하는 중…", "Stopping at a safe point…"))
+
+    def allow_cancel(self, total=0):
+        self.cancel_action = threading.Event()
+        self.stop.configure(state="normal")
+        self.stop.grid(row=3, column=3, sticky="e")
+        if total:
+            self.batch_count(0, total)
+        return self.cancel_action
+
+    def batch_count(self, n, total):
+        self.overall.configure(text=tx("전체 {0}/{1}건 · {2}%", "Overall {0}/{1} · {2}%",n,total,round(100*n/total)))
+        self.overall.grid(row=3, column=0, sticky="w")
+
+    def select_batch(self):
+        if self.busy:
+            return
+        error = self.read_local()
+        self.render()
+        if error or not self.root_path:
+            self.set_status(error or tr("Mods 폴더를 먼저 선택하세요."),ERROR)
+            return
+        keys = batch_keys(self.entries.values(),self.visible_keys,self.checks)
+        if not keys:
+            self.set_status(tx("목록에 선택 가능한 Git 모드가 없습니다.", "No selectable Git mods in this view."))
+            return
+        picker = BatchPicker(self, keys)
+        self.root.wait_window(picker)
+        if picker.result:
+            self.install_batch(picker.result)
+
+    def retry_batch(self):
+        if not self.retry_keys & self.entries.keys():
+            self.set_status(tx("실패한 일괄 설치가 없습니다.", "No failed batch installs."))
+            return
+        self.install_batch(self.retry_keys)
+
+    def failed_checks(self):
+        return {e.key for e in self.entries.values()
+                if e.key in self.lookup_errors or e.share_status == UNAVAILABLE}
+
+    def retry_checks(self):
+        keys = self.failed_checks()
+        if keys:
+            self.refresh_dates(keys)
+        else:
+            self.set_status(tx("재시도할 조회가 없습니다.", "No failed checks to retry."))
+
+    def record(self, line):
+        self.activity.insert(0, datetime.now().strftime("%H:%M:%S  ") + str(line)[:350])
+        del self.activity[200:]
+
+    def show_activity(self):
+        errors = [f"{self.entries[k].name or self.entries[k].repo} · {v}" for k,v in self.failure_details.items()
+                  if k in self.entries and k in self.lookup_errors]
+        BatchReportDialog(self.root,tx("이번 실행 · 최근 작업 200건","This session · last 200 actions"),
+                          errors+self.activity or ["—"], title=tx("작업 기록", "Activity"))
+
+    def toggle_pin(self):
+        entry = self.entries.get(self.address_menu_key)
+        if not self.busy and entry and self.store_entry(replace(entry,pinned=not entry.pinned)):
+            self.set_status(tx("일괄 작업에서 제외했습니다. 직접 업데이트는 가능합니다.",
+                               "Excluded from batch. Manual updates are available.") if not entry.pinned
+                            else tx("고정을 해제했습니다.", "Unpinned."))
+
+    def view_history(self):
+        entry = self.entries[self.address_menu_key]
+        copies = self.local_by_package.get(entry.package_id, [])
+        local = copies[0] if len(copies)==1 else None
+        def work(progress):
+            remote = lookup_entry(entry)
+            return remote, tools.history(entry, local, remote)
+        def received(result):
+            remote, lines = result
+            self.pending_heads.discard(entry.key)
+            self.lookup_errors.discard(entry.key)
+            self.store_entry(replace(entry, remote=remote, checked_at=tools.now()))
+            BatchReportDialog(self.root, entry.name or entry.repo, lines, title=tx("업데이트 내역", "Changes"))
+        self.run_task(tx("커밋과 변경 파일 확인 중…", "Comparing commits and files…"), work, received)
+
+    def audit(self, mods=None):
+        if self.busy or not self.root_path:
+            return
+        mods = tuple(self.local if mods is None else mods)
+        cancel = self.allow_cancel()
+        def work(progress):
+            checked, notes = {}, []
+            for i, mod in enumerate(mods,1):
+                if cancel.is_set():
+                    break
+                progress(tx("파일 검사 {0}/{1} · {2}", "Checking {0}/{1} · {2}", i,len(mods),mod.name))
+                try:
+                    diff = integrity(mod.folder)
+                    if diff is None:
+                        notes.append(mod.name+" · "+tx("검사 기록 없음 · 원본 비교 가능", "No baseline · compare to source"))
+                    elif any(diff):
+                        checked[mod.package_id] = (mod.folder, mod.marker)
+                        notes.append(mod.name+"\n"+tools.change_text(diff))
+                except (UpdateError, ValueError, OSError) as exc:
+                    notes.append(f"{mod.name} · {exc}")
+            return checked, notes
+        def show(result):
+            checked, notes = result
+            if not cancel.is_set():
+                for m in mods:
+                    self.checks.pop(m.package_id, None)
+            self.checks.update(checked)
+            self.render_registry()
+            title = tx("파일 검사", "File check")
+            summary = tx("변경 {0}개 · 주소 메뉴에서 원본과 비교 및 복구", "{0} changed · compare or repair from address menu",len(checked))
+            self.set_status(tr("취소") if cancel.is_set() else summary)
+            BatchReportDialog(self.root, summary, notes or [tr("취소") if cancel.is_set() else tx("모두 일치","All matched")],title=title)
+        self.run_task(tx("설치 파일 검사", "Checking installed files"), work, show)
+
+    def compare_install(self, mod=None):
+        if self.busy or not self.root_path:
+            return
+        if mod is None:
+            entry = self.entries[self.address_menu_key]
+        else:
+            # A manual repair must keep an existing registration associated with its source.
+            entry = next((replace(e,package_id=mod.package_id) for e in self.entries.values()
+                          if mod.package_id in e.package_ids and e.key == repository_key(str(mod.marker.get("repo","")))),
+                         Registration("",mod.package_id,mod.name))
+        manual = mod is not None or entry.browser_download
+        source = None
+        if manual:
+            chosen = filedialog.askopenfilename(parent=self.root, title=tx("비교할 원본 선택","Select source archive"),
+                         filetypes=[(tx("원본 파일","Source"),"*.zip *.rar *.7z *.png *.jpg *.jpeg *.webp *.gif *.bmp")])
+            if not chosen:
+                return
+            source = Path(chosen)
+        root = str(self.root_path)
+        snapshot = []
+        def work(progress):
+            remote = Remote(entry.repo,"","",()) if manual else lookup_entry(entry)
+            asset = None if manual else direct_asset(entry,remote)
+            if not manual and asset is None:
+                raise UpdateError(tx("먼저 모드 연결 다시 확인에서 배포 파일을 선택하세요.", "Relink the release asset first."))
+            signature = archive_source_signature(source) if manual else None
+            diff = update(root,remote,asset,progress,expected_package_id=entry.package_id,local_zip=source,preview=True,snapshot=snapshot)
+            return remote,asset,diff,signature
+        def received(result):
+            remote,asset,diff,signature = result
+            if not manual:
+                self.pending_heads.discard(entry.key)
+                self.lookup_errors.discard(entry.key)
+                self.store_entry(replace(entry,remote=remote,checked_at=tools.now()))
+            title = tx("원본 비교 · 재설치", "Compare and reinstall")
+            summary = tx("적용 시 기존 설치본 전체를 백업한 뒤 원본으로 교체합니다.",
+                         "Applying replaces the whole mod after a full backup.")
+            if any(diff):
+                BatchReportDialog(self.root,summary,[tools.change_text(diff)],title=title)
+            prompt = tx("로컬 수정도 원본으로 돌아갑니다. 백업 후 재설치할까요?",
+                        "Local edits will be reset. Back up and reinstall?") if any(diff) else tx(
+                        "파일이 일치합니다. 백업 후 같은 버전을 재설치하고 검사 기준과 버전 기록을 갱신할까요?",
+                        "Files match. Back up and reinstall to refresh the file and version records?")
+            if not messagebox.askyesno(title,prompt,parent=self.root,default="no"):
+                if snapshot:
+                    snapshot[0][0].close()
+                self.set_status(tx("설치본을 유지했습니다.", "Kept installed files."))
+                return
+            def apply(progress):
+                if source and (not signature or archive_source_signature(source)!=signature):
+                    raise UpdateError(tx("원본 파일이 변경되었습니다.", "Source archive changed."))
+                try:
+                    return update(root,remote,asset,progress,expected_package_id=entry.package_id,local_zip=source,force=True,snapshot=snapshot)
+                finally:
+                    if snapshot:
+                        snapshot[0][0].close()
+            def done(value):
+                self.checks.pop(entry.package_id,None)
+                self.reload_local(False)
+                self.set_status(tx("{0} 백업 및 재설치 완료","Backed up and reinstalled {0}",value[0]), SUCCESS)
+            self.run_download(title,apply,done)
+        self.run_download(tx("원본과 비교 중…","Comparing original…"),work,received)
+
+    def compatibility(self):
+        if self.busy or not self.root_path:
+            return
+        root = self.root_path
+        version = self.options.get("version","auto")
+        if version not in ("1.5","1.6","1.7","1.8"):
+            version = tools.game_version(root)
+        title = tx("호환성·중복 검사","Compatibility")
+        def show(lines):
+            summary = tx("RimWorld {0} · 설치된 모드 기준 {1}건 · 활성화 여부 미반영",
+                         "RimWorld {0} · {1} findings across installed mods, including inactive ones",version,len(lines))
+            self.set_status(summary)
+            BatchReportDialog(self.root,summary,lines or [tx("선언된 문제 없음","No declared issues")],title=title)
+        self.run_task(title, lambda p: tools.compatibility(root,version,p), show)
+
+    def retention(self):
+        try:
+            return max(1,int(self.options.get("keep",3))), max(1,int(self.options.get("days",30)))
+        except (ValueError,TypeError):
+            return 3,30
+
+    def cleanup(self, automatic=False):
+        if self.busy or not self.root_path:
+            return
+        path = str(self.root_path)
+        keep,days = self.retention()
+        title = tx("백업 정리","Backup cleanup")
+        def execute(approved):
+            self.run_task(title, lambda p:tools.prune(path,keep,days,approved),
+                          lambda count:self.set_status(tx("로컬 백업 {0}개 정리 완료","Removed {0} local backups",count)))
+        def ready(result):
+            n,size,old,saved = result
+            prompt = tx("전체 {0}개 · {1:.1f} MiB\n최근 {2}개 및 {3}일 이내 백업 보존\n정리 가능 {4}개 · {5:.1f} MiB",
+                        "Total {0} · {1:.1f} MiB\nKeep newest {2} and last {3} days\nEligible {4} · {5:.1f} MiB",
+                        n,size/1048576,keep,days,len(old),saved/1048576)
+            self.set_status(prompt.splitlines()[0])
+            if not old:
+                messagebox.showinfo(title,prompt,parent=self.root)
+            elif messagebox.askyesno(title,prompt+"\n\n"+"\n".join(b.directory.name for b in old[:6])+
+                   ("\n…" if len(old)>6 else "")+tx("\n\n대상 전체를 영구 삭제할까요?","\n\nPermanently delete eligible backups?"),
+                   parent=self.root,default="no"):
+                execute(old)
+        if automatic:
+            execute(None)
+        else:
+            self.run_task(title, lambda p:tools.backup_stats(path,keep,days),ready)
+
+    def extra_settings(self,tabs):
+        manage = ttk.Frame(tabs,padding=15)
+        ai = ttk.Frame(tabs,padding=(14,9))
+        tabs.add(manage,text=tx("로컬 관리","Maintenance"))
+        tabs.add(ai,text=tx("주소 자동 탐색","Find sources"))
+        clean = tk.BooleanVar(value=self.options.get("cleanup") is True)
+        startup = tk.BooleanVar(value=self.options.get("startup") is True)
+        use_ai = tk.BooleanVar(value=self.options.get("ai") is True)
+        ttk.Label(manage,text=tx("로컬 모드 백업","Local mod backups")).pack(anchor="w")
+        line = ttk.Frame(manage)
+        line.pack(anchor="w",pady=9)
+        keep, days = self.retention()
+        inputs = []
+        for caption, value in ((tx("모드별 최근 개수","Keep per mod"),keep),(tx("보관 일수","Days"),days)):
+            ttk.Label(line,text=caption).pack(side="left")
+            var = tk.StringVar(value=str(value))
+            inputs.append(var)
+            spin = ttk.Spinbox(line,from_=1,to=3650,width=6,textvariable=var)
+            spin.pack(side="left",padx=(6,16))
+        ttk.Checkbutton(manage,text=tx("시작할 때 오래된 백업 자동 정리","Clean old backups at startup"),
+                        variable=clean).pack(anchor="w")
+        ttk.Label(manage,wraplength=460,text=tx("두 조건을 모두 초과한 로컬 백업만 영구 삭제합니다. 모드별 최신 백업과 Google Drive 백업은 유지합니다.",
+                  "Permanently delete local backups only beyond both limits. Always keep the latest and all Drive backups.")).pack(anchor="w",pady=8)
+        ttk.Separator(manage).pack(fill="x",pady=8)
+        ttk.Label(manage,text=tx("호환성 검사 버전 · 자동 감지 실패 시 1.7","Compatibility target · auto defaults to 1.7")).pack(anchor="w")
+        version = ttk.Combobox(manage,width=16,values=("auto","1.5","1.6","1.7","1.8"),state="readonly")
+        version.set(self.options.get("version","auto"))
+        version.pack(anchor="w",pady=8)
+        ttk.Checkbutton(ai,text=tx("시작 시 주소 없는 모드 자동 탐색·등록","Find and register unlinked mods on startup"),
+                        variable=startup).pack(anchor="w")
+        ttk.Label(ai,wraplength=490,text=tx("GitHub·GitLab·GitGud에서 packageId가 일치하는 단일 후보만 등록합니다.",
+                 "Register a single verified packageId match from GitHub, GitLab or GitGud.")).pack(anchor="w",pady=(3,6))
+        ttk.Checkbutton(ai,text=tx("검색 실패 시 AI 사용 (요금 발생 가능)","Use AI for unresolved mods (charges may apply)"),
+                        variable=use_ai).pack(anchor="w")
+        ttk.Label(ai,wraplength=490,text=tx("키 형식을 인식하면 해당 제공사에 모델 목록만 요청합니다. 선택한 모델에는 탐색당 이름·ID 최대 10건을 한 번만 전송합니다.",
+                  "Recognized keys request a model list from that provider. One AI call per scan sends up to 10 titles and IDs.")).pack(anchor="w",pady=(4,6))
+        picker = self.model_picker = ModelPicker(ai,self.options)
+        picker.pack(fill="x")
+        def opened(_):
+            if tabs.select()==str(ai):
+                picker.on_open()
+        tabs.bind("<<NotebookTabChanged>>",opened,add="+")
+        def save(group):
+            if self.busy:
+                return
+            options = self.options.copy()
+            try:
+                if group == "manage":
+                    a,b = (int(v.get()) for v in inputs)
+                    if not (1<=a<=3650 and 1<=b<=3650):
+                        raise ValueError()
+                    options.update(cleanup=clean.get(),keep=a,days=b,version=version.get())
+                else:
+                    options["startup"]=startup.get()
+                    picker.apply_to(options,use_ai.get())
+                write_atomic(self.options_path / "options.json",json.dumps(options).encode())
+                self.options = options
+                if group == "ai" and self.discovery:
+                    self.discovery.set()
+            except (OSError,UpdateError,ValueError) as error:
+                messagebox.showerror(tr("설정"),str(error) or tx("1~3650 사이로 입력하세요.","Enter 1–3650."),parent=self.cloud_window)
+                return
+            self.set_status(tx("설정을 저장했습니다.","Settings saved."),SUCCESS)
+            return True
+        def forget():
+            if self.busy:
+                return
+            try:
+                if picker.forget():
+                    if self.discovery:
+                        self.discovery.set()
+                    if self.options.get("provider","openai")==picker.code and self.options.get("base","")==(
+                            picker.selected().base if picker.code in ai_api.CUSTOM else ""):
+                        use_ai.set(False)
+                        save("ai")
+                    picker.status.set(tx("이 연결의 키를 삭제했습니다.","Key removed for this connection."))
+            except (OSError, UpdateError) as error:
+                messagebox.showerror(tr("설정"),str(error),parent=self.cloud_window)
+        def run(group):
+            if save(group):
+                self.cloud_window.destroy()
+                if group=="ai":
+                    self.auto_link()
+                else:
+                    self.cleanup()
+        for frame,group,action in ((manage,"manage",tx("용량 확인·정리","Review backups")),(ai,"ai",tx("지금 탐색","Find now"))):
+            bar = ttk.Frame(frame)
+            bar.pack(anchor="w",pady=(7,0))
+            ttk.Button(bar,text=tr("적용"),command=lambda g=group:save(g)).pack(side="left")
+            ttk.Button(bar,text=action,command=lambda g=group:run(g)).pack(side="left",padx=5)
+            if group=="ai":
+                ttk.Button(bar,text=tx("키 삭제","Remove key"),command=forget).pack(side="left")
+
+    def auto_link(self, startup=False):
+        if self.discovery:
+            self.discovery.set()
+            self.set_status(tx("자동 탐색을 중지하는 중…","Stopping discovery…"))
+            return
+        if self.busy or not self.root_path:
+            self.set_status(tr("Mods 폴더를 먼저 선택하세요."),ERROR)
+            return
+        if self.read_local():
+            self.render()
+            return
+        origin = self.root_path
+        mods,entries = tuple(self.local), tuple(self.entries.values())
+        if startup:
+            ignored = self.options.get("excluded", [])
+            if isinstance(ignored,list):
+                mods = tuple(m for m in mods if auto.package_hash(m.package_id) not in ignored)
+        linked = {pid for e in entries for pid in e.package_ids}
+        if not any(m.package_id not in linked for m in mods):
+            self.set_status(tx("주소가 없는 모드가 없습니다.", "No unlinked mods."))
+            return
+        enabled = self.options.get("ai") is True
+        try:
+            svc=ai_api.from_settings(self.options) if enabled else None
+        except UpdateError as error:
+            self.set_status(str(error),ERROR)
+            return
+        if not startup:
+            text = tx("주소가 없는 모드를 공개 저장소에서 이름·식별자로 검색하고 일치하는 주소를 등록합니다.",
+                      "Search public repositories by name and ID, then register matching sources.")
+            if enabled:
+                text += tx("\n{0} · {1} · 최대 10개, 한 번만 요청 (요금 발생 가능)",
+                           "\n{0} · {1} · up to 10 unresolved mods in one call (charges may apply)",
+                           svc.name,self.options.get("model",auto.DEFAULT_MODEL))
+            if not messagebox.askokcancel(tx("주소 자동 탐색","Find sources"),text,parent=self.root):
+                return
+        cancel = threading.Event() if startup else self.allow_cancel()
+        model = self.options.get("model",auto.DEFAULT_MODEL)
+        def work(progress):
+            key = ai_api.load_key(svc) if enabled else ""
+            if enabled and not key and not svc.optional_key:
+                raise UpdateError(tx("설정에서 API 키를 확인하세요.", "Check your API key in settings."))
+            return auto.discover_all(mods,entries,progress,cancel,self.options_path/"terms.json",
+                                     model=model,key=key,startup=startup,svc=svc)
+        def received(result):
+            if isinstance(result,Exception):
+                self.set_status(str(result),ERROR)
+                return
+            found,total,used,notes = result
+            if cancel.is_set() or self.root_path != origin:
+                self.set_status(tr("취소"))
+                return
+            occupied = {p for e in self.entries.values() for p in e.package_ids}
+            found = [e for e in found if e.key not in self.entries and e.package_id not in occupied
+                     and len(self.local_by_package.get(e.package_id,()))==1]
+            if found:
+                updated = self.entries | {e.key:e for e in found}
+                if not self.persist(updated):
+                    return
+                self.entries = updated
+                if self.cloud_account and self.cloud_account.auto_backup:
+                    self.cloud_pending = True
+                self.begin_head_checks(found)
+                self.render()
+            summary = tx("미등록 {0}개 · 신규 등록 {1}개 · AI {2}토큰",
+                         "Unlinked {0} · registered {1} · AI tokens {2}",total,len(found),used)
+            self.set_status(summary,ERROR if notes else SUCCESS)
+            for note in notes[:30]:
+                self.record(note)
+            if not startup:
+                BatchReportDialog(self.root,summary,[f"{e.name} → {e.repo}" for e in found]+notes or
+                                  [tx("일치하는 단일 주소가 없습니다.","No unique match found.")],title=tx("주소 자동 탐색","Find sources"))
+        if startup:
+            self.discovery = cancel
+            self.find_all.configure(text=tx("탐색 중지","Stop search"))
+            def background():
+                try:
+                    result = work(lambda _: None)
+                except Exception as exc:
+                    result = exc
+                self.events.put(("discovery",received,result))
+            threading.Thread(target=background,daemon=True).start()
+        else:
+            self.run_task(tx("미등록 모드 탐색 중…","Finding unlinked mods…"),work,received)
+
+    def on_start_tasks(self):
+        if not self.scheduled and not getattr(self,"search_scheduled",False):
+            return
+        if (self.cloud_window and self.cloud_window.winfo_exists()) or self.busy or self.cloud_pending or not self.root_path:
+            return
+        if self.scheduled:
+            self.scheduled = False
+            self.search_scheduled = self.options.get("startup") is True
+            if self.options.get("cleanup") is True:
+                self.cleanup(True)
+                return
+        if getattr(self,"search_scheduled",False):
+            self.search_scheduled = False
+            self.auto_link(True)
 
     def configure_styles(self):
         style = ttk.Style(self.root)
@@ -599,12 +1129,46 @@ class UpdaterApp:
         style.map("Primary.TButton", background=[("disabled", "#d6dfe8"), ("active", "#164775")],
                   foreground=[("disabled", "#53677b")])
 
-    def build(self):
-        header = tk.Frame(self.root, background=INK, padx=22, pady=14)
-        header.grid(row=0, column=0, sticky="ew")
-        tk.Label(header, text=tr("림월드 로컬 모드 업데이터"), font=("Malgun Gothic", 18, "bold"),
-                 background=INK, foreground="white", anchor="w").pack(fill="x")
+        style.configure("Header.TButton", width=0, padding=(10, 6), background="#27445f",
+                        foreground="white", bordercolor="#47647e", lightcolor="#27445f", darkcolor="#27445f")
+        style.map("Header.TButton", background=[("disabled", "#22394e"), ("active", "#38618a")],
+                  foreground=[("disabled", "#a8bccc")])
+        style.configure("Select.Primary.TButton", font=("Malgun Gothic", 10, "bold"), padding=(12, 4))
+        style.configure("Batch.TButton", background="#edf5fd", foreground=ACCENT, padding=(10, 4))
+        style.map("Batch.TButton", background=[("disabled", "#e6eaed"), ("active", "#d5e9fb")],
+                  foreground=[("disabled", "#607184")])
+        style.configure("Retry.TButton", width=0, padding=(9, 5), background="#fff0d8", foreground="#854407")
+        style.map("Retry.TButton", background=[("disabled", "#f4f6f8"), ("active", "#ffe1af")],
+                  foreground=[("disabled", "#647688")])
 
+    def build_header(self):
+        header = tk.Frame(self.root, background=INK, padx=18, pady=12)
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        title = tk.Label(header, text=tr("림월드 로컬 모드 업데이터"), font=("Malgun Gothic", 18, "bold"),
+                         background=INK, foreground="white", anchor="w")
+        title.grid(row=0, column=0, sticky="w")
+        bar = tk.Frame(header, background=INK)
+        bar.grid(row=0, column=1, sticky="e")
+        self.tools = {}
+        for key, label, command in (
+                ("audit", tx("설치 파일 검사", "Verify files"), self.audit),
+                ("compatibility", tx("호환성·중복 검사", "Compatibility"), self.compatibility),
+                ("cleanup", tx("백업 용량·정리", "Backup cleanup"), self.cleanup),
+                ("activity", tx("작업 기록", "Activity"), self.show_activity)):
+            button = ttk.Button(bar, text=label, command=command, style="Header.TButton")
+            button.pack(side="left", padx=(6, 0))
+            self.tools[key] = button
+
+        def fit_header(event):
+            stacked = event.width < title.winfo_reqwidth() + bar.winfo_reqwidth() + 52
+            if stacked != bool(int(bar.grid_info()["row"])):
+                bar.grid_configure(row=int(stacked), column=int(not stacked),
+                                   columnspan=2 if stacked else 1, pady=(6 if stacked else 0, 0))
+        header.bind("<Configure>", fit_header)
+
+    def build(self):
+        self.build_header()
         form = ttk.Frame(self.root, style="Panel.TFrame", padding=(12, 9))
         form.grid(row=1, column=0, sticky="ew", padx=18, pady=(13, 10))
         form.columnconfigure(1, weight=1)
@@ -633,8 +1197,13 @@ class UpdaterApp:
         tabs.add(self.local_tab, text=tr("로컬 모드 비교"))
         self.build_registry_tab()
         self.build_local_tab()
-        self.batch_button = ttk.Button(tabs, text=tr("일괄 설치·업데이트"),
-                                       command=self.install_batch, style="Primary.TButton")
+        self.batch_bar = ttk.Frame(tabs)
+        self.select_button = ttk.Button(self.batch_bar, text=tx("선택 설치·업데이트", "Select & update"),
+                                        command=self.select_batch, style="Select.Primary.TButton")
+        self.select_button.pack(side="left", padx=(0, 6))
+        self.batch_button = ttk.Button(self.batch_bar, text=tr("일괄 설치·업데이트"),
+                                       command=self.install_batch, style="Batch.TButton")
+        self.batch_button.pack(side="left")
         tabs.bind("<<NotebookTabChanged>>", self.place_batch_button)
         self.place_batch_button()
 
@@ -661,31 +1230,35 @@ class UpdaterApp:
         self.download_fill = self.download_bar.create_rectangle(0, 0, 0, 0, fill="#23854b", width=0)
         self.download_bar.bind("<Configure>", self.draw_download_bar)
         self.download_percent = None
+        self.extra_controls(self.search_bar,footer)
         self.set_status(tr("모드 주소를 등록하거나 로컬 모드 비교에서 설치본을 확인하세요."))
 
     def place_batch_button(self, event=None):
         if self.tabs.select() == str(self.reg_tab):
-            self.batch_button.place(relx=1, x=-2, y=1, anchor="ne")
+            self.batch_bar.place(relx=1, x=-2, y=1, anchor="ne")
         else:
-            self.batch_button.place_forget()
+            self.batch_bar.place_forget()
 
     def build_registry_tab(self):
         tab = self.reg_tab
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(3, weight=1)
-        self.summary = ttk.Label(tab, style="Muted.TLabel", padding=(10, 8))
-        self.summary.grid(row=0, column=0, columnspan=2, sticky="ew")
         search = ttk.Frame(tab, style="Panel.TFrame", padding=(10, 0, 10, 7))
+        self.search_bar = search
         search.grid(row=1, column=0, columnspan=2, sticky="ew")
-        ttk.Label(search, text=tr("등록 모드 검색"), style="Panel.TLabel").pack(side="left", padx=(0, 8))
+        search.columnconfigure(1, weight=1)
+        self.compact_search = False
+        self.search_label = ttk.Label(search, text=tr("등록 모드 검색"), style="Panel.TLabel")
+        self.search_label.grid(row=0, column=0, padx=(0, 8))
         self.registry_query = tk.StringVar(master=tab)
-        self.registry_search = ttk.Entry(search, textvariable=self.registry_query, width=38)
-        self.registry_search.pack(side="left")
+        self.registry_search = ttk.Entry(search, textvariable=self.registry_query, width=29)
+        self.registry_search.grid(row=0, column=1, sticky="ew")
         self.registry_search.bind("<Escape>", lambda _: self.registry_query.set(""))
-        self.registry_clear = ttk.Button(search, text=tr("검색 초기화"), command=lambda: self.registry_query.set(""))
-        self.registry_clear.pack(side="left", padx=7)
+        self.registry_clear = ttk.Button(search, text=tr("검색 초기화"), command=self.reset_search)
+        self.registry_clear.grid(row=0, column=2, padx=7)
         self.registry_search_count = ttk.Label(search, style="Muted.TLabel")
-        self.registry_search_count.pack(side="left")
+        self.registry_search_count.grid(row=0, column=3)
+        search.bind("<Configure>", self.fit_registry_search)
         header = tk.Frame(tab, bg="#e6edf4")
         header.grid(row=2, column=0, sticky="ew")
         for col, ((width, weight), label) in enumerate(zip(COLUMNS, (
@@ -713,7 +1286,30 @@ class UpdaterApp:
         self.address_menu.add_command(label=tr("브라우저로 이동하기"), command=self.open_registered_address)
         self.address_menu.add_command(label=tr("모드 연결 다시 확인"), command=self.recheck_registered_address)
         self.address_menu.add_command(label=tr("브라우저 / 파일 적용"), command=self.open_loverslab_file_options)
+        self.address_menu.add_separator()
+        self.address_menu.add_command(label=tx("버전 고정","Pin version"),command=self.toggle_pin)
+        self.address_menu.add_command(label=tx("이 주소만 새로고침","Refresh this source"),
+                                      command=lambda:self.refresh_dates({self.address_menu_key}))
+        self.address_menu.add_command(label=tx("업데이트 내역","View changes"),command=self.view_history)
+        self.address_menu.add_command(label=tx("설치 파일 검사","Verify files"),
+                                      command=lambda:self.audit(self.local_by_package.get(self.entries[self.address_menu_key].package_id,[])))
+        self.address_menu.add_command(label=tx("원본 비교·재설치","Compare and reinstall"),command=self.compare_install)
         self.registry_query.trace_add("write", self.search_registry)
+
+    def fit_registry_search(self, event):
+        # Keep the entry usable when Windows scales text on a narrow display.
+        compact = event.width < self.root.winfo_fpixels("7.65i")
+        if compact != self.compact_search:
+            self.compact_search = compact
+            self.search_label.configure(text=tx("모드 검색", "Search") if compact else tr("등록 모드 검색"))
+            self.registry_clear.configure(text=tx("초기화", "Clear") if compact else tr("검색 초기화"),
+                                          width=0 if compact else -9)
+            self.show_search_count()
+
+    def show_search_count(self):
+        count, total = len(self.visible_keys), len(self.entries)
+        label = f"{count}/{total}" if self.compact_search else tr("검색 결과 {0}/{1}개", count, total)
+        self.registry_search_count.configure(text=label if self.registry_query.get().strip() else "")
 
     def search_registry(self, *_):
         self.render_registry()
@@ -727,7 +1323,12 @@ class UpdaterApp:
         self.address_menu_key = key
         entry = self.entries[key]
         self.address_menu.entryconfigure(1, state="disabled" if self.busy or entry.browser_download else "normal")
-        self.address_menu.entryconfigure(2, state="normal" if entry.is_loverslab and not self.busy else "disabled")
+        self.address_menu.entryconfigure(2, state="normal" if (entry.is_loverslab or not entry.browser_download) and not self.busy else "disabled")
+        copies = self.local_by_package.get(entry.package_id,[])
+        self.address_menu.entryconfigure(4,label=tx("고정 해제","Unpin") if entry.pinned else tx("버전 고정","Pin version"))
+        for i,allowed in enumerate((not entry.browser_download, not entry.is_community_original, not entry.browser_download,
+                                    len(copies)==1,len(copies)==1),4):
+            self.address_menu.entryconfigure(i,state="normal" if allowed and not self.busy else "disabled")
         label = event.widget
         try:
             self.address_menu.tk_popup(label.winfo_rootx(), label.winfo_rooty() + label.winfo_height())
@@ -746,7 +1347,7 @@ class UpdaterApp:
 
     def open_loverslab_file_options(self):
         entry = self.entries.get(self.address_menu_key)
-        if entry and entry.is_loverslab and not self.busy:
+        if entry and (entry.is_loverslab or not entry.browser_download) and not self.busy:
             self.choose_browser_zip(entry)
 
     def build_local_tab(self):
@@ -755,20 +1356,28 @@ class UpdaterApp:
         tab.rowconfigure(1, weight=1)
         tools = ttk.Frame(tab, style="Panel.TFrame", padding=(9, 5))
         tools.grid(row=0, column=0, columnspan=2, sticky="ew")
-        self.filter_checkbox = ttk.Checkbutton(tools, text=tr("등록 주소가 없는 모드만 표시"),
+        self.filter_checkbox = ttk.Checkbutton(tools, text=tx("주소 없는 모드만", "Unlinked only"),
                                                variable=self.filter_missing, command=self.render_local)
         self.filter_checkbox.pack(side="left")
-        self.link_button = ttk.Button(tools, text=tr("선택한 모드에 주소 등록"), command=self.register_selected)
+        self.link_button = ttk.Button(tools, text=tx("선택 모드 주소 등록","Link selected"), command=self.register_selected)
         self.link_button.pack(side="right")
         self.discover_button = ttk.Button(tools, text=tr("주소 탐색"), command=self.discover_selected)
         self.discover_button.pack(side="right", padx=(0, 6))
         self.local_archive_button = ttk.Button(tools, text=tr("압축파일 설치"), command=self.choose_local_archives,
                                                style="Primary.TButton")
         self.local_archive_button.pack(side="right", padx=(0, 6))
-        self.repair_permissions_button = ttk.Button(tools, text=tr("폴더 권한 복구"),
+        self.repair_permissions_button = ttk.Button(tools, text=tx("폴더 권한 복구","Fix access"),
                                                     command=self.choose_permission_repairs)
         if os.name == "nt":
             self.repair_permissions_button.pack(side="right", padx=(0, 6))
+        self.find_all = ttk.Button(tools,text=tx("자동 탐색","Find all"),command=self.auto_link)
+        self.find_all.pack(side="right",padx=(0,6))
+        self.local_menu = tk.Menu(tab,tearoff=False)
+        self.local_menu.add_command(label=tx("설치 파일 검사","Verify files"),
+                                    command=lambda:self.audit([self.local_context]))
+        self.local_menu.add_command(label=tx("압축파일 비교·재설치","Compare and reinstall archive"),
+                                    command=lambda:self.compare_install(self.local_context))
+        self.local_menu.add_command(label=tx("호환성·중복 검사","Check compatibility"),command=self.compatibility)
         columns = ("name", "package", "registry", "folder")
         self.tree = ttk.Treeview(tab, columns=columns, show="headings", selectmode="browse")
         for column, label, width in zip(columns, (tr("모드"), "packageId", tr("등록된 저장소 주소"), tr("폴더")),
@@ -780,12 +1389,22 @@ class UpdaterApp:
         scroll.grid(row=1, column=1, sticky="ns")
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.tag_configure("missing", foreground=ERROR)
+        def context(event):
+            row = self.tree.identify_row(event.y)
+            if row in self.table_mods and not self.busy:
+                self.tree.selection_set(row)
+                self.local_context = self.table_mods[row][0]
+                self.local_menu.tk_popup(event.x_root,event.y_root)
+        self.tree.bind("<Button-3>",context)
         self.tree.bind("<<TreeviewSelect>>", lambda _: self.sync_local_button())
 
     def close(self):
         if self.busy or self.cloud_pending:
             self.set_status(tr("진행 중인 작업이 끝나면 창을 닫을 수 있습니다."))
             return
+        if self.discovery:
+            self.discovery.set()
+        self.head_cancel.set()
         self.root.after_cancel(self.poll_timer)
         self.root.destroy()
 
@@ -822,6 +1441,8 @@ class UpdaterApp:
         except (OSError, ValueError, UpdateError) as exc:
             self.set_status(str(exc), ERROR)
             return
+        if self.discovery:
+            self.discovery.set()
         self.mods.set(str(path))
         self.last_backup = None
         self.reload_local()
@@ -841,6 +1462,8 @@ class UpdaterApp:
             self.local = []
             scan_error = tr('로컬 Mods 폴더를 읽지 못했습니다. {0}', exc)
         self.local_by_package = local_index(self.local)
+        self.checks = {m.package_id:(m.folder,m.marker) for m in self.local
+                       if self.checks.get(m.package_id)==(m.folder,m.marker)}
         linked = dict(restore_entries(self.entries.values(), self.local))
         if linked != self.entries:
             self.entries = linked
@@ -1003,6 +1626,7 @@ class UpdaterApp:
         frame = ttk.Frame(tabs, padding=16)
         tabs.add(accounts, text=tr("다운로드 계정"))
         tabs.add(frame, text=tr("Google Drive 백업"))
+        self.extra_settings(tabs)
         self.build_download_accounts(accounts)
         self.cloud_label = ttk.Label(frame, wraplength=510, justify="left")
         self.cloud_label.pack(anchor="w", pady=(0, 8))
@@ -1080,7 +1704,7 @@ class UpdaterApp:
         for provider, title, connect, check in accounts:
             row = ttk.LabelFrame(frame, text=title, padding=9)
             row.pack(fill="x", pady=(0, 8))
-            label = ttk.Label(row, text=self.local_download_account_status(provider), wraplength=450)
+            label = ttk.Label(row, text=self.recent_accounts.get(provider) or self.local_download_account_status(provider), wraplength=450)
             label.pack(anchor="w", pady=(0, 5))
             actions = ttk.Frame(row)
             actions.pack(fill="x")
@@ -1104,13 +1728,14 @@ class UpdaterApp:
             return tr("MEGAcmd 설치됨 · [상태 확인]을 눌러 주세요.")
         try:
             base = account_folder(provider)
-            saved = any((base / name / "Default").is_dir() for name in ("WebView2", "Edge", "Chrome",
+            saved = any((base / name / "Default").is_dir() for name in ("Edge", "Chrome",
                                                                          "Edge-Recovery", "Chrome-Recovery"))
         except (UpdateError, OSError):
             return tr("계정 상태를 확인할 수 없습니다.")
         return tr("전용 프로필 있음 · [상태 확인]을 눌러 주세요.") if saved else tr("로그인 필요")
 
     def set_download_account_status(self, provider, status):
+        self.recent_accounts.pop(provider,None)
         if self.cloud_window and self.cloud_window.winfo_exists():
             self.download_account_widgets[provider][0].configure(text=status)
 
@@ -1121,15 +1746,20 @@ class UpdaterApp:
         def work(progress):
             if connect:
                 connect(progress)
-            return check()
+            return check(progress) if provider == "LoversLab" else check()
+
+        def ready(result):
+            last = f"{result}  ·  {datetime.now():%H:%M}"
+            self.set_download_account_status(provider, last)
+            self.recent_accounts[provider] = last
+            self.set_status(tr("계정 상태 확인 완료 · {0}", provider))
 
         def failed(error):
             self.set_download_account_status(provider, str(error))
             self.set_status(str(error), ERROR)
 
         self.set_download_account_status(provider, tr("로그인 창을 여는 중…") if connect else tr("계정 상태 확인 중…"))
-        self.run_task(tr("다운로드 계정을 확인하는 중…"), work,
-                      lambda result: self.set_download_account_status(provider, result), failed)
+        self.run_task(tr("다운로드 계정을 확인하는 중…"), work, ready, failed)
 
     def logout_download_account(self, provider, title):
         is_cli = provider == "MEGAcmd"
@@ -1306,9 +1936,14 @@ class UpdaterApp:
             self.cloud_failed(error)
             return
 
+        if self.discovery:
+            self.discovery.set()
+        self.retry_keys.clear()
+        self.failure_details.clear()
         self.entries = entries
         self.mods.set(local_path)
         self.lookup_errors.clear()
+        self.begin_head_checks()
         self.browser_archive_required.clear()
         self.last_backup = None
         self.reload_local(show_status=False)
@@ -1324,15 +1959,31 @@ class UpdaterApp:
         for control in (self.browse_button, self.scan_button, self.register_button, self.url_input,
                         self.local_archive_button):
             control.configure(state=state)
+        for key, button in self.tools.items():
+            button.configure(state=state if self.root_path or key == "activity" else "disabled")
+        self.find_all.configure(state=state if self.root_path else "disabled")
         self.repair_permissions_button.configure(state=state if self.root_path else "disabled")
         self.settings_button.configure(state=state)
         self.refresh_cloud_controls()
         self.refresh_button.configure(state=state if self.entries else "disabled")
-        batch_available = self.root_path and any(not entry.browser_download for entry in self.entries.values())
+        batch_available = self.root_path and any(not entry.browser_download and not entry.pinned for entry in self.entries.values())
         self.batch_button.configure(state=state if batch_available else "disabled")
         store = self.backup_store()
         self.backup_button.configure(state="normal" if store and store.is_dir() else "disabled")
         self.restore_button.configure(state="normal" if self.root_path and not self.busy else "disabled")
+
+    def update_registry_actions(self):
+        selectable = (not self.busy and self.root_path
+                      and batch_keys(self.entries.values(), self.visible_keys, self.checks))
+        self.select_button.configure(state="normal" if selectable else "disabled")
+        checks = len(self.failed_checks())
+        installs = len(self.retry_keys & self.entries.keys())
+        self.retry_checks_button.configure(
+            text=tx("조회 실패 재확인 ({0})", "Retry checks ({0})", checks),
+            state="normal" if checks and not self.busy else "disabled")
+        self.retry_batch_button.configure(
+            text=tx("설치 실패 재시도 ({0})", "Retry installs ({0})", installs),
+            state="normal" if installs and self.root_path and not self.busy else "disabled")
 
     def render_registry(self):
         for key in self.registry_widgets.keys() - self.entries.keys():
@@ -1344,39 +1995,35 @@ class UpdaterApp:
         for entry in self.entries.values():
             installed = self.local_by_package.get(entry.package_id, [])
             name = installed[0].name if len(installed) == 1 else entry.name or entry.repo
-            status = link_status(entry, installed, root_read)
+            status = self.registry_status(entry, installed, root_read)
             if root_read and len(entry.package_ids) > 1:
                 count = sum(bool(self.local_by_package.get(package)) for package in entry.package_ids)
                 status = tr("설치됨 {0}/{1}", count, len(entry.package_ids)) if count else tr("설치본 없음")
             registry.append((entry, installed, name, status))
 
         linked_ids = {package for entry in self.entries.values() for package in entry.package_ids}
-        updates = sum(status == tr("업데이트 가능") for _, _, _, status in registry)
-        missing = sum(status == tr("설치본 없음") for _, _, _, status in registry)
-        pending = sum(1 for entry in self.entries.values() if not entry.package_id)
         unregistered = sum(1 for mod in self.local if mod.package_id not in linked_ids)
-        comparison = (tr('업데이트 가능 {0}  ·  설치본 없음 {1}  ·  주소 없는 로컬 모드 {2}', updates, missing, unregistered)
-                      if root_read else tr("Mods 폴더를 선택하면 설치본을 비교합니다"))
-        self.summary.configure(text=tr('등록 주소 {0}  ·  {1}  ·  연결 확인 필요 {2}', len(self.entries), comparison, pending))
         tab_labels = tr('로컬 모드 비교 ({0})', len(self.local)) if self.root_path else tr("로컬 모드 비교")
         self.tabs.tab(self.local_tab, text=tab_labels)
 
+        filtered = self.filter_rows(registry, unregistered)
         if terms:
             visible = []
-            for item in registry:
+            for item in filtered:
                 entry, _, name, _ = item
                 searchable = " ".join((name, entry.name, entry.url, *entry.package_ids)).casefold()
                 if all(term in searchable for term in terms):
                     visible.append(item)
         else:
-            visible = registry
-        visible_keys = {entry.key for entry, _, _, _ in visible}
+            visible = filtered
+        self.visible_keys = visible_keys = {entry.key for entry, _, _, _ in visible}
+        self.update_registry_actions()
         for key in self.registry_widgets.keys() - visible_keys:
             self.registry_widgets[key].hide()
-        self.registry_clear.configure(state="normal" if query else "disabled")
-        self.registry_search_count.configure(text=tr("검색 결과 {0}/{1}개", len(visible), len(registry)) if terms else "")
+        self.registry_clear.configure(state="normal" if query or self.filter_mode.get()!="all" else "disabled")
+        self.show_search_count()
         if not visible:
-            self.empty_registry.configure(text=tr("검색어와 일치하는 등록 모드가 없습니다.") if terms
+            self.empty_registry.configure(text=tr("검색어와 일치하는 등록 모드가 없습니다.") if terms or registry
                                           else tr("등록할 모드 주소를 위에 입력하세요."))
             self.empty_registry.grid(row=0, column=0, columnspan=len(COLUMNS), sticky="w")
             return
@@ -1396,18 +2043,36 @@ class UpdaterApp:
                     latest += "\n" + release_text(entry.remote.label)
             browser_fallback = not entry.browser_download and self.requires_browser(entry)
             if entry.key in self.lookup_errors:
-                latest += tr("\n조회 실패")
+                latest = (tr("조회 실패 · 이전 기록") + "\n" + latest) if entry.remote else tr("최신 여부 확인 불가")
+            elif entry.key in self.pending_heads:
+                latest = tr("최신 커밋 확인 중…")
             latest_style = ("Warning.TLabel" if entry.key in self.lookup_errors
                             or (entry.share_status and entry.share_status != AVAILABLE) else "Panel.TLabel")
             local_style = "Panel.TLabel"
-            if status in {tr("업데이트 가능"), tr("설치본 없음"), tr("설치본 중복"), tr("연결 확인 필요")}:
+            if status in {tr("업데이트 가능"), tr("설치본 없음"), tr("설치본 중복"), tr("연결 확인 필요"),
+                          tr("최신 여부 확인 불가")}:
                 local_style = "Warning.TLabel"
             elif status == tr("최신 배포 설치됨"):
                 local_style = "Success.TLabel"
+            if entry.checked_at:
+                stamp = short_date(entry.checked_at)
+                if stamp.startswith(str(datetime.now().year)+"-"):
+                    stamp = stamp[5:]
+                latest += "\n" + tx("확인 {0}","Checked {0}",stamp)
+            if status == tr("최신 배포 설치됨") and installed and installed[0].package_id not in self.checks:
+                status = tx("배포 버전 일치","Version matches")
+            if entry.pinned:
+                name = tx("[고정] ","[Pinned] ") + name
+            altered = any(p in self.checks for p in entry.package_ids)
+            if altered:
+                status = tx("파일 변경","Files changed") + (" · " + status if status==tr("업데이트 가능") else "")
+                local_style = "Warning.TLabel"
             labels = ((short_date(entry.downloaded_at), "Panel.TLabel"), (latest, latest_style),
                       (status + (tr("\n브라우저 다운로드") if browser_fallback else ""), local_style))
             action_text, actionable = row_action_state(entry, installed, root_read,
                                                        browser_fallback=browser_fallback)
+            if altered and not entry.browser_download and len(installed)==1:
+                action_text = tx("비교·복구","Compare / repair")
             row = self.registry_widgets.get(entry.key)
             if row is None:
                 row = self.registry_widgets[entry.key] = RegistryRow(self, entry.key)
@@ -1540,6 +2205,8 @@ class UpdaterApp:
             self.cloud_pending = True
         self.url.set("")
         self.tabs.select(self.reg_tab)
+        if hasattr(self,"filter_mode"):
+            self.reset_search()
         if entry.is_file_share:
             if entry.is_community_original:
                 self.set_status(tr("원본 이미지 주소를 등록했습니다. 오른쪽 버튼에서 다운로드 및 적용할 수 있습니다."), SUCCESS)
@@ -1569,7 +2236,20 @@ class UpdaterApp:
         del entries[entry.key]
         if self.persist(entries):
             self.entries = entries
+            if self.discovery:
+                self.discovery.set()
+            if entry.package_id and self.options.get("startup") is True:
+                try:
+                    ignored = self.options.get("excluded",[])
+                    ignored = ignored if isinstance(ignored,list) else []
+                    self.options["excluded"] = (ignored+[auto.package_hash(entry.package_id)])[-2000:]
+                    write_atomic(self.options_path/"options.json",json.dumps(self.options).encode())
+                except OSError as exc:
+                    self.record(str(exc))
+            self.retry_keys.discard(entry.key)
+            self.failure_details.pop(entry.key,None)
             self.lookup_errors.discard(entry.key)
+            self.pending_heads.discard(entry.key)
             self.browser_archive_required.discard(entry.key)
             self.render()
             self.set_status(tr("등록 목록에서 주소를 삭제했습니다."), SUCCESS)
@@ -1633,6 +2313,8 @@ class UpdaterApp:
         self.set_status(status, color)
 
     def run_task(self, status, action, complete, failed=None):
+        if self.busy:
+            return
         self.busy = True
         self.render()
         self.progress.grid()
@@ -1646,6 +2328,30 @@ class UpdaterApp:
                 self.events.put(("error", failed, exc))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def run_download(self, status, action, complete, failed=None):
+        if not hasattr(self, "stop"):
+            return self.run_task(status,action,complete,failed)
+        if self.busy:
+            return
+        cancel = self.allow_cancel()
+        def run(progress):
+            def check():
+                if cancel.is_set():
+                    raise Cancelled(tr("취소"))
+            def send(item):
+                check()
+                progress(item)
+            send.check_cancel = check
+            return action(send)
+        def fail(exc):
+            if isinstance(exc,Cancelled):
+                self.set_status(tx("다운로드를 취소했습니다.","Download cancelled."))
+            elif failed:
+                failed(exc)
+            else:
+                self.set_status(str(exc),ERROR)
+        self.run_task(status,run,complete,fail)
 
     def progress_message(self, status):
         self.events.put(("progress", None, status))
@@ -1682,12 +2388,73 @@ class UpdaterApp:
         self.download_bar.grid_remove()
         self.download_percent = None
 
+    def registry_status(self, entry, installed, root_read):
+        if root_read and len(installed) == 1 and entry.package_id:
+            if entry.key in self.lookup_errors:
+                return tr("최신 여부 확인 불가")
+            if entry.key in self.pending_heads:
+                return tr("최신 커밋 확인 중…")
+        return link_status(entry, installed, root_read)
+
+    def begin_head_checks(self, additions=None):
+        # Only start public GitGud checks. Keep existing workers for newly discovered sources.
+        if additions is None:
+            self.head_cancel.set()
+            self.pending_heads.clear()
+            additions = self.entries.values()
+        if self.head_cancel.is_set():
+            self.head_cancel = threading.Event()
+        cancel = self.head_cancel
+        jobs = queue.Queue()
+        for entry in additions:
+            if entry.is_gitgud and entry.key not in self.pending_heads:
+                self.pending_heads.add(entry.key)
+                jobs.put(entry)
+
+        def worker():
+            while not cancel.is_set():
+                try:
+                    entry = jobs.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    result = lookup_entry(entry)
+                except Exception as exc:
+                    result = exc
+                self.events.put(("head", cancel, (entry.key, result)))
+
+        for _ in range(min(3, jobs.qsize())):
+            threading.Thread(target=worker, daemon=True).start()
+
+    def accept_head(self, cancel, result):
+        key, remote = result
+        if cancel.is_set() or key not in self.pending_heads or key not in self.entries:
+            return False
+        self.pending_heads.remove(key)
+        if remote is None or isinstance(remote,Exception):
+            self.failure_details[key] = str(remote)[:240]
+            self.lookup_errors.add(key)
+        else:
+            self.lookup_errors.discard(key)
+            self.entries[key] = replace(self.entries[key], remote=remote, checked_at=tools.now())
+        return True
+
     def poll(self):
+        heads_changed = False
         latest_progress = None
         latest_transfer = None
         try:
             while True:
                 kind, callback, value = self.events.get_nowait()
+                if kind == "discovery":
+                    self.discovery_result = callback,value
+                    continue
+                if kind == "count":
+                    self.batch_count(*value)
+                    continue
+                if kind == "head":
+                    heads_changed |= self.accept_head(callback, value)
+                    continue
                 if kind == "progress":
                     if isinstance(value, DownloadProgress):
                         latest_transfer = value
@@ -1697,6 +2464,9 @@ class UpdaterApp:
                 latest_progress = None
                 latest_transfer = None
                 self.busy = False
+                self.cancel_action = None
+                self.stop.grid_remove()
+                self.overall.grid_remove()
                 self.reset_task_progress()
                 self.render()
                 if kind == "error":
@@ -1706,21 +2476,37 @@ class UpdaterApp:
                         self.set_status(str(value) or type(value).__name__, ERROR)
                 else:
                     callback(value)
+                if not self.busy:
+                    self.record(self.status.cget("text"))
         except queue.Empty:
             pass
+        if heads_changed:
+            if not self.pending_heads and not self.head_cancel.is_set():
+                self.persist()
+            self.render_registry()
         if latest_progress is not None:
             self.set_status(latest_progress)
         if latest_transfer is not None:
             self.show_download_progress(latest_transfer)
+        if self.discovery_result and not self.busy:
+            callback, value = self.discovery_result
+            self.discovery_result = self.discovery = None
+            self.find_all.configure(text=tx("자동 탐색","Find all"))
+            callback(value)
+            self.record(self.status.cget("text"))
         if self.cloud_pending and not self.busy:
             self.cloud_pending = False
             self.backup_cloud(automatic=True)
+        self.on_start_tasks()
         self.poll_timer = self.root.after(70, self.poll)
 
-    def refresh_dates(self):
+    def refresh_dates(self, keys=None):
         if self.busy or not self.entries:
             return
-        entries = tuple(entry for entry in self.entries.values() if not entry.is_community_original)
+        entries = tuple(e for e in self.entries.values() if not e.is_community_original and (keys is None or e.key in keys))
+        if keys is None:
+            self.head_cancel.set()
+        self.pending_heads.difference_update(e.key for e in entries)
         if not entries:
             self.set_status(tr("파일 공유 링크에서 다시 내려받으면 설치본과 파일 내용을 비교합니다."))
             return
@@ -1743,7 +2529,7 @@ class UpdaterApp:
                         completed += 1
                         progress(tr('최신 날짜와 공유 링크 확인 중 ({0}/{1}) · {2}', completed, len(entries), entry.repo))
 
-            # Private LoversLab lookups use the same WebView2 profile and run in order.
+            # Private LoversLab lookups use the same isolated browser profile and run in order.
             loverslab = [entry for entry in entries if entry.is_loverslab]
             public = [entry for entry in entries if not entry.is_loverslab]
             with ThreadPoolExecutor(max_workers=4) as pool:
@@ -1763,12 +2549,14 @@ class UpdaterApp:
 
         def received(report):
             remotes, errors, shares = report
-            self.lookup_errors = set(errors)
+            self.lookup_errors.difference_update(e.key for e in entries)
+            self.lookup_errors.update(errors)
+            self.failure_details.update(errors)
             self.browser_archive_required.difference_update(remotes)
-            changed = self.entries | {key: replace(self.entries[key], remote=remote) for key, remote in remotes.items()}
-            changed.update({key: replace(changed[key], share_status=status) for key, status in shares.items()})
+            changed = self.entries | {key: replace(self.entries[key], remote=remote, checked_at=tools.now()) for key, remote in remotes.items()}
+            changed.update({key: replace(changed[key], share_status=status, checked_at=tools.now()) for key, status in shares.items()})
+            self.entries = changed
             if self.persist(changed):
-                self.entries = changed
                 share_summary = (tr('날짜 {0}개 · 공유 링크 {1}개 확인 · 만료·삭제 {2}개', len(remotes), sum((bool(value) for value in shares.values())), sum(('만료' in value for value in shares.values()))))
                 if errors:
                     first = next(iter(errors.values()))
@@ -1780,9 +2568,13 @@ class UpdaterApp:
                     self.set_status(share_summary, SUCCESS)
             self.render()
 
-        self.run_task(tr("최신 업데이트 날짜와 공유 링크를 확인하는 중…"), load, received)
+        def failed(exc):
+            self.lookup_errors.update(e.key for e in entries)
+            self.render()
+            self.set_status(str(exc),ERROR)
+        self.run_task(tr("최신 업데이트 날짜와 공유 링크를 확인하는 중…"), load, received,failed)
 
-    def install_batch(self):
+    def install_batch(self, keys=None):
         if self.busy:
             return
         scan_error = self.read_local()
@@ -1791,18 +2583,38 @@ class UpdaterApp:
             self.set_status(scan_error or tr("Mods 폴더를 먼저 선택하세요."), ERROR)
             return
         root = self.root_path
-        entries = tuple(self.entries.values())
+        all_entries = tuple(self.entries.values())
+        eligible = [e for e in all_entries if not e.browser_download and not e.pinned and (keys is None or e.key in keys)]
+        entries = tuple(e for e in eligible if e.package_id not in self.checks)
+        protected = len(eligible)-len(entries)
+        if not entries:
+            self.set_status(tx("파일 변경 항목은 [비교·복구]를 이용하세요.", "Use Compare / repair for changed files.")
+                            if protected else tx("일괄 작업 대상이 없습니다.", "No eligible batch items."))
+            return
         local = tuple(self.local)
+        cancel = self.allow_cancel(len(entries))
+        def report(n,total):
+            self.events.put(("count",None,(n,total)))
         self.run_task(tr("일괄 설치·업데이트를 준비하는 중…"),
-                      lambda progress: batch_install(root, entries, progress, local=local), self.finish_batch)
+                      lambda progress: batch_install(root,entries,progress,local=local,all_entries=all_entries,
+                                                     cancel=cancel,report=report),
+                      lambda results:self.finish_batch(results,cancel.is_set(),protected))
 
-    def finish_batch(self, results):
+    def finish_batch(self, results, cancelled=False, protected=0):
         scan_error = self.read_local()
-        changed = self.entries | dict(restore_entries((result.entry for result in results), self.local))
+        changed = self.entries | dict(restore_entries((r.entry for r in results if r.lookup_ok), self.local))
         issues = []
         for result in results:
             entry = result.entry
+            if result.lookup_ok is not None:
+                self.pending_heads.discard(entry.key)
+            if result.outcome==tr("실패"):
+                self.retry_keys.add(entry.key)
+                self.record(f"{entry.name or entry.repo} · {result.detail}")
+            elif result.outcome!=tr("취소"):
+                self.retry_keys.discard(entry.key)
             if result.lookup_ok is False:
+                self.failure_details[entry.key] = result.detail
                 self.lookup_errors.add(entry.key)
             elif result.lookup_ok:
                 self.lookup_errors.discard(entry.key)
@@ -1824,18 +2636,24 @@ class UpdaterApp:
         self.render()
         counts = Counter(result.outcome for result in results)
         summary = "  ·  ".join(f"{label} {counts[label]}" for label in (tr("설치"), tr("업데이트"), tr("최신"), tr("건너뜀"), tr("실패")))
-        self.set_status(tr('일괄 작업 완료 · {0}', summary), ERROR if counts[tr("실패")] or scan_error or not saved else SUCCESS)
+        if protected:
+            summary += tx("  ·  로컬 변경 보호 {0}", "  ·  kept {0} modified",protected)
+        if cancelled:
+            summary = tx("중지됨 · ","Stopped · ") + summary
+        self.set_status(summary if cancelled else tr('일괄 작업 완료 · {0}', summary), ERROR if counts[tr("실패")] or scan_error or not saved else SUCCESS)
         if issues:
             BatchReportDialog(self.root, summary, issues)
 
     def requires_browser(self, entry):
-        return (entry.browser_download or entry.key in self.browser_archive_required
-                or (entry.is_gitgud and entry.key in self.lookup_errors))
+        return entry.browser_download or entry.key in self.browser_archive_required
 
     def row_action(self, key):
         if not self.busy:
             entry = self.entries[key]
-            if entry.is_loverslab and self.root_path:
+            if not entry.browser_download and entry.package_id in getattr(self,"checks",{}):
+                self.address_menu_key = key
+                self.compare_install()
+            elif entry.is_loverslab and self.root_path:
                 self.fetch_loverslab_archive(entry)
             elif self.requires_browser(entry):
                 self.choose_browser_zip(entry)
@@ -2055,7 +2873,7 @@ class UpdaterApp:
         if not self.root_path:
             self.set_status(tr("Mods 폴더를 먼저 선택하세요."), ERROR)
             return
-        self.run_task(tr("원본 이미지 다운로드를 준비하는 중…"),
+        self.run_download(tr("원본 이미지 다운로드를 준비하는 중…"),
                       lambda progress: download_original(entry.url, url, progress),
                       receive or (lambda archive: self.apply_browser_archive(entry, archive)), reject)
 
@@ -2085,7 +2903,7 @@ class UpdaterApp:
             elif reject:
                 reject(error)
 
-        self.run_task(tr("구글 드라이브 다운로드를 준비하는 중…"),
+        self.run_download(tr("구글 드라이브 다운로드를 준비하는 중…"),
                       lambda progress: download_drive(source_url or entry.url, progress, visible=visible, signed_in=signed_in),
                       receive or (lambda archive: self.apply_browser_archive(entry, archive)), failed)
 
@@ -2115,7 +2933,7 @@ class UpdaterApp:
                 messagebox.showwarning(tr("MEGA 다운로드"), tr('{0}\n[받은 파일 선택]으로도 적용할 수 있습니다.', error),
                                        parent=self.root)
 
-        self.run_task(tr("MEGA 다운로드를 준비하는 중…"),
+        self.run_download(tr("MEGA 다운로드를 준비하는 중…"),
                       lambda progress: download_mega(source_url or entry.url, progress, visible=visible),
                       receive or (lambda archive: self.apply_browser_archive(entry, archive)), failed)
 
@@ -2138,11 +2956,6 @@ class UpdaterApp:
                                        parent=self.root)
 
         def download(progress):
-            if not visible:
-                try:
-                    return download_loverslab_webview(entry.url, entry.asset_name, progress)
-                except WebViewUnavailable as error:
-                    progress(tr('{0} 기존 브라우저로 다시 시도합니다.', error))
             return download_with_account(entry.url, entry.asset_name, progress, visible=visible)
 
         def received(archive):
@@ -2151,31 +2964,37 @@ class UpdaterApp:
             else:
                 self.apply_browser_archive(entry, archive)
 
-        self.run_task(tr("LoversLab 다운로드를 준비하는 중…"), download, received, failed)
+        self.run_download(tr("LoversLab 다운로드를 준비하는 중…"), download, received, failed)
 
     def login_loverslab(self):
         def failed(error):
             self.set_status(str(error), ERROR)
             messagebox.showwarning(tr("LoversLab 로그인"), str(error), parent=self.root)
 
-        self.run_task(tr("LoversLab 로그인 창을 여는 중…"), connect_loverslab_account,
-                      lambda _: self.set_status(tr("LoversLab 로그인 창을 닫았습니다. [계정으로 다운로드]를 눌러 파일을 받으세요.")),
-                      failed)
+        def login(progress):
+            connect_loverslab_account(progress)
+            return loverslab_account_status(progress)
+
+        self.run_task(tr("LoversLab 로그인 창을 여는 중…"), login,
+                      lambda result: self.set_status(f"LoversLab · {result}"), failed)
 
     def fetch_entry(self, entry, install, *, recheck=False):
+        self.pending_heads.discard(entry.key)
+
         def failed(error):
             self.lookup_errors.add(entry.key)
             self.render()
             if entry.is_gitgud:
-                self.set_status(tr('{0} 오른쪽 버튼에서 브라우저로 받은 압축 파일을 선택할 수 있습니다.', error), ERROR)
-                if install:
-                    self.choose_browser_zip(entry)
+                self.set_status(tx("{0} · 주소 메뉴에서 [브라우저 / 파일 적용]을 선택할 수 있습니다.","{0} · Browser / file is available from the address menu.",error),ERROR)
+                self.failure_details[entry.key] = str(error)
             else:
                 self.set_status(str(error), ERROR)
 
         def received(remote):
             self.lookup_errors.discard(entry.key)
-            updated = replace(entry, remote=remote)
+            updated = replace(entry, remote=remote, checked_at=tools.now())
+            if entry.key in self.entries:
+                self.entries[entry.key] = replace(self.entries[entry.key], remote=remote, checked_at=tools.now())
             if not recheck:
                 updated = restore_links(updated, self.local)
             if updated.browser_download:
@@ -2209,7 +3028,7 @@ class UpdaterApp:
         if needs_browser_archive(entry, error):
             self.browser_archive_required.add(entry.key)
             self.render()
-            self.set_status(tr('{0} 오른쪽 버튼에서 브라우저로 받은 압축 파일을 선택할 수 있습니다.', error), ERROR)
+            self.set_status(tx("{0} · 주소 메뉴에서 [브라우저 / 파일 적용]을 선택할 수 있습니다.","{0} · Browser / file is available from the address menu.",error),ERROR)
             if open_dialog:
                 self.choose_browser_zip(entry)
         elif isinstance(error, PackageMismatch) and not entry.browser_download:
@@ -2278,7 +3097,8 @@ class UpdaterApp:
             source_repo = entry.remote.repo if entry.remote else entry.repo
             return prepare_local_archive(local_zip, source_repo=source_repo), signature
 
-        self.run_task(tr("압축 파일에서 림월드 모드 구조를 확인하는 중…"), inspect, received,
+        task = self.run_download if local_zip is None else self.run_task
+        task(tr("압축 파일에서 림월드 모드 구조를 확인하는 중…"), inspect, received,
                       failed=lambda error: self.zip_failed(entry, error))
 
     def install(self, entry, asset, *, local_zip=None, prepared=None, source_signature=None):
@@ -2331,7 +3151,8 @@ class UpdaterApp:
             self.render()
             self.zip_failed(entry, error, open_dialog=True)
 
-        self.run_task(tr("설치를 준비하는 중…") if install_new else tr("업데이트를 준비하는 중…"), apply, received, failed)
+        task = self.run_download if local_zip is None else self.run_task
+        task(tr("설치를 준비하는 중…") if install_new else tr("업데이트를 준비하는 중…"), apply, received, failed)
         return True
 
 
